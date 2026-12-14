@@ -1,0 +1,753 @@
+"""Local Streamlit workbench for translating Japanese Light Novels."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from core.ai_helper import (
+    DEFAULT_MODEL,
+    DEFAULT_PROVIDER,
+    DEFAULT_THINKING_LEVEL,
+    PROVIDERS,
+    THINKING_LEVELS,
+    translate_paragraphs_batch,
+    translate_titles_batch,
+)
+from core.database import (
+    create_series,
+    delete_glossary_term,
+    delete_series,
+    get_paragraphs,
+    init_db,
+    list_chapters,
+    list_glossary,
+    list_series,
+    save_paragraphs_batch,
+    update_chapter,
+    update_chapters_titles,
+    update_series,
+    upsert_glossary_term,
+)
+from core.epub_exporter import export_series_to_epub
+from core.epub_parser import import_epub_to_db
+from core.glossary import find_terms_in_text, highlight_terms_html
+
+RAW_EPUB_DIR = Path(__file__).resolve().parent / "data" / "raw_epubs"
+GLOSSARY_CATEGORIES = ("character", "place", "skill", "term", "other")
+CHAPTER_STATUSES = ("raw", "translating", "done")
+
+_CUSTOM_CSS = """
+<style>
+.jp-para-box {
+    background-color: rgba(128, 128, 128, 0.06);
+    border-left: 3px solid #6b7280;
+    border-radius: 6px;
+    padding: 0.75rem 0.9rem;
+    font-size: 1.03rem;
+    line-height: 1.8;
+    margin-bottom: 0.25rem;
+}
+.jp-para-box mark {
+    background-color: #fde047;
+    color: #111827;
+    padding: 0.05rem 0.2rem;
+    border-radius: 3px;
+    font-weight: 600;
+}
+</style>
+"""
+
+
+def _select_active_series(series_list: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Resolve and persist the active series selection in `st.session_state`."""
+    if not series_list:
+        return None
+
+    id_to_series = {s["id"]: s for s in series_list}
+    current_id = st.session_state.get("selected_series_id")
+    if current_id not in id_to_series:
+        current_id = series_list[0]["id"]
+        st.session_state["selected_series_id"] = current_id
+
+    options = [s["id"] for s in series_list]
+    chosen_id = st.sidebar.selectbox(
+        "Bộ truyện đang chọn",
+        options=options,
+        index=options.index(current_id),
+        format_func=lambda sid: id_to_series[sid]["title_vi"] or id_to_series[sid]["title_jp"],
+    )
+    st.session_state["selected_series_id"] = chosen_id
+    return id_to_series[chosen_id]
+
+
+@dataclass(frozen=True)
+class AISettings:
+    """User-selected AI provider and credentials from the sidebar."""
+
+    provider: str
+    api_key: str
+    model: str
+    base_url: str
+    thinking_level: str
+    only_empty: bool
+
+    def call_kwargs(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "api_key": self.api_key,
+            "model": self.model,
+            "base_url": self.base_url,
+            "thinking_level": self.thinking_level,
+        }
+
+
+def _ai_translate_series_titles(series: dict[str, Any], ai_settings: AISettings) -> None:
+    """Translate the series title and chapter titles in batches using AI."""
+    chapters = list_chapters(series["id"])
+    glossary = list_glossary(series["id"])
+
+    items: list[tuple[str, str]] = []
+    if (not ai_settings.only_empty or not (series["title_vi"] or "").strip()) and (series["title_jp"] or "").strip():
+        items.append(("series", series["title_jp"]))
+    for ch in chapters:
+        if (not ai_settings.only_empty or not (ch["title_vi"] or "").strip()) and (ch["title_jp"] or "").strip():
+            items.append((f"ch_{ch['id']}", ch["title_jp"]))
+
+    if not items:
+        st.info("Tên sách và toàn bộ tên chương đều đã có bản dịch tiếng Việt.")
+        return
+
+    total_in = 0
+    total_out = 0
+    translated_count = 0
+    used_model = ai_settings.model
+    batch_size = 15
+    ch_by_key = {f"ch_{ch['id']}": ch for ch in chapters}
+
+    progress_bar = st.progress(0.0, text=f"Đang gọi {used_model} dịch {len(items)} tiêu đề...")
+    total_chunks = math.ceil(len(items) / batch_size)
+    for chunk_idx, start in enumerate(range(0, len(items), batch_size), start=1):
+        chunk = items[start : start + batch_size]
+        res = translate_titles_batch(chunk, glossary, **ai_settings.call_kwargs())
+        total_in += res.input_tokens
+        total_out += res.output_tokens
+        used_model = res.model
+
+        if "series" in res.translations:
+            update_series(series["id"], series["title_jp"], res.translations["series"], series["author"])
+            st.session_state.pop(f"series_vi_input_{series['id']}", None)
+            st.session_state.pop(f"tr_series_vi_{series['id']}", None)
+
+        ch_updates: list[tuple[int, str]] = []
+        for key, title_vi in res.translations.items():
+            if key in ch_by_key:
+                ch_id = ch_by_key[key]["id"]
+                ch_updates.append((ch_id, title_vi))
+                st.session_state.pop(f"ch_title_vi_{ch_id}", None)
+        if ch_updates:
+            update_chapters_titles(ch_updates)
+
+        translated_count += len(res.translations)
+        progress_bar.progress(chunk_idx / total_chunks, text=f"Đã dịch {translated_count}/{len(items)} tiêu đề...")
+
+    st.session_state["last_title_notice"] = (
+        f"AI đã dịch {translated_count} tiêu đề ({used_model}) · "
+        f"Tokens: {total_in:,} in / {total_out:,} out"
+    )
+    st.rerun()
+
+
+def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISettings) -> None:
+    st.header("📚 Thư viện & Nhập EPUB")
+
+    last_title_notice = st.session_state.pop("last_title_notice", None)
+    if last_title_notice:
+        st.success(last_title_notice)
+
+    with st.expander("➕ Nhập file EPUB tiếng Nhật mới", expanded=not series_list):
+        with st.form("import_epub_form", clear_on_submit=True):
+            uploaded = st.file_uploader("Chọn file .epub gốc", type=["epub"])
+            custom_title_vi = st.text_input("Tên tiếng Việt (tùy chọn, có thể bổ sung sau)")
+            submitted = st.form_submit_button("Phân tích & Nhập vào thư viện", type="primary")
+
+        if submitted:
+            if uploaded is None:
+                st.warning("Vui lòng chọn một file .epub trước.")
+            else:
+                RAW_EPUB_DIR.mkdir(parents=True, exist_ok=True)
+                dest = RAW_EPUB_DIR / Path(uploaded.name).name
+                dest.write_bytes(uploaded.getvalue())
+                with st.spinner("Đang đọc EPUB và tách chương..."):
+                    summary = import_epub_to_db(dest, title_vi=custom_title_vi)
+                st.session_state["selected_series_id"] = summary["series_id"]
+                st.success(
+                    f"Đã nhập **{summary['title_jp']}** "
+                    f"({summary['chapters_imported']} chương, {summary['paragraphs_imported']} đoạn văn)."
+                )
+                st.rerun()
+
+    with st.expander("📝 Tạo bộ truyện trống (không cần EPUB)"):
+        with st.form("manual_series_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            t_jp = c1.text_input("Tên gốc tiếng Nhật *")
+            t_vi = c2.text_input("Tên tiếng Việt")
+            author = st.text_input("Tác giả")
+            if st.form_submit_button("Tạo bộ truyện"):
+                if not t_jp.strip():
+                    st.warning("Tên gốc tiếng Nhật không được để trống.")
+                else:
+                    sid = create_series(t_jp, t_vi, author)
+                    st.session_state["selected_series_id"] = sid
+                    st.success("Đã tạo bộ truyện mới.")
+                    st.rerun()
+
+    st.subheader("Danh sách bộ truyện")
+    if not series_list:
+        st.info("Thư viện chưa có truyện nào. Hãy tải lên một file `.epub` ở trên.")
+        return
+
+    for s in series_list:
+        total = s["paragraph_count"] or 0
+        done = s["translated_count"] or 0
+        pct = (done / total) if total else 0.0
+        display_name = s["title_vi"] or s["title_jp"]
+
+        with st.container(border=True):
+            top_left, top_right = st.columns([4, 1])
+            with top_left:
+                st.markdown(f"### {display_name}")
+                if s["title_vi"] and s["title_jp"]:
+                    st.caption(f"Tên gốc: {s['title_jp']} · Tác giả: {s['author'] or 'Chưa rõ'}")
+                else:
+                    st.caption(f"Tác giả: {s['author'] or 'Chưa rõ'}")
+                st.progress(pct, text=f"{s['chapter_count']} chương · Đã dịch {done}/{total} đoạn ({pct:.0%})")
+
+            with top_right:
+                if st.button("Mở dịch", key=f"open_s_{s['id']}", use_container_width=True):
+                    st.session_state["selected_series_id"] = s["id"]
+                    st.session_state["pending_nav_page"] = "✍️ Dịch Song Ngữ"
+                    st.rerun()
+
+                if st.button("✨ AI dịch tên", key=f"ai_titles_{s['id']}", help="Dịch tên sách & tên tất cả chương", use_container_width=True):
+                    try:
+                        _ai_translate_series_titles(s, ai_settings)
+                    except Exception as exc:
+                        st.error(f"Lỗi khi gọi AI: {exc}")
+
+                confirm_key = f"confirm_del_s_{s['id']}"
+                if st.session_state.get(confirm_key):
+                    if st.button("Xác nhận xóa", key=f"do_del_s_{s['id']}", type="primary", use_container_width=True):
+                        delete_series(s["id"])
+                        st.session_state.pop(confirm_key, None)
+                        st.rerun()
+                elif st.button("Xóa", key=f"ask_del_s_{s['id']}", use_container_width=True):
+                    st.session_state[confirm_key] = True
+                    st.rerun()
+
+            with st.expander("Sửa thông tin bộ truyện"):
+                with st.form(f"edit_series_{s['id']}"):
+                    e1, e2, e3 = st.columns(3)
+                    new_jp = e1.text_input("Tên gốc JP", value=s["title_jp"], key=f"series_jp_input_{s['id']}")
+                    new_vi = e2.text_input("Tên tiếng Việt", value=s["title_vi"], key=f"series_vi_input_{s['id']}")
+                    new_author = e3.text_input("Tác giả", value=s["author"], key=f"series_author_input_{s['id']}")
+                    if st.form_submit_button("Cập nhật"):
+                        if new_jp.strip():
+                            update_series(s["id"], new_jp, new_vi, new_author)
+                            st.success("Đã cập nhật thông tin.")
+                            st.rerun()
+
+
+def _render_sidebar_ai_settings() -> AISettings:
+    st.sidebar.divider()
+    with st.sidebar.expander("🤖 Trợ lý AI (Dịch nháp)", expanded=False):
+        provider_ids = list(PROVIDERS.keys())
+        provider = st.selectbox(
+            "Nhà cung cấp API",
+            options=provider_ids,
+            index=provider_ids.index(DEFAULT_PROVIDER),
+            format_func=lambda pid: PROVIDERS[pid].label,
+            key="ai_provider",
+        )
+        spec = PROVIDERS[provider]
+
+        # Initialize or reset model & base_url defaults whenever the user switches providers.
+        if st.session_state.get("_prev_ai_provider") != provider:
+            st.session_state["ai_model_name"] = spec.default_model
+            st.session_state["ai_base_url"] = spec.default_base_url
+            st.session_state["_prev_ai_provider"] = provider
+
+        key_hint = f"để trống nếu dùng {spec.env_key}" if spec.requires_api_key else "tùy chọn với server local"
+        api_key = st.text_input(
+            f"API Key ({key_hint})",
+            type="password",
+            key=f"ai_api_key_{provider}",
+        )
+        model_name = st.text_input("Model", key="ai_model_name")
+        st.caption("Gợi ý: " + ", ".join(f"`{m}`" for m in spec.suggested_models))
+
+        base_url = ""
+        if spec.id != "gemini":
+            base_url = st.text_input("Base URL", key="ai_base_url")
+
+        thinking_level = DEFAULT_THINKING_LEVEL
+        if spec.id == "gemini":
+            st.session_state.setdefault("ai_thinking_level", DEFAULT_THINKING_LEVEL)
+            thinking_level = st.selectbox(
+                "Mức suy luận (Thinking)",
+                options=THINKING_LEVELS,
+                key="ai_thinking_level",
+                help="`minimal` / `low` phản hồi nhanh & tiết kiệm token; `medium` suy nghĩ kỹ hơn.",
+            )
+
+        only_empty = st.checkbox("Chỉ dịch các đoạn đang trống", value=True, key="ai_only_empty")
+
+    return AISettings(
+        provider=provider,
+        api_key=api_key,
+        model=model_name.strip() or spec.default_model,
+        base_url=base_url.strip() or spec.default_base_url,
+        thinking_level=thinking_level,
+        only_empty=only_empty,
+    )
+
+
+def _render_sidebar_quick_glossary(series_id: int) -> None:
+    st.sidebar.divider()
+    st.sidebar.subheader("⚡ Thêm nhanh Glossary")
+    with st.sidebar.form("quick_glossary_form", clear_on_submit=True):
+        term_jp = st.text_input("Từ gốc (JP)")
+        term_vi = st.text_input("Nghĩa / Tên dịch (VN)")
+        category = st.selectbox("Phân loại", GLOSSARY_CATEGORIES)
+        note = st.text_input("Ghi chú xưng hô")
+        if st.form_submit_button("Lưu thuật ngữ"):
+            if not term_jp.strip() or not term_vi.strip():
+                st.sidebar.warning("Cần nhập cả từ JP và nghĩa VN.")
+            else:
+                upsert_glossary_term(series_id, term_jp, term_vi, category, note)
+                st.sidebar.success(f"Đã lưu: {term_jp} → {term_vi}")
+                st.rerun()
+
+
+def _render_translate_page(
+    series: dict[str, Any] | None,
+    ai_settings: AISettings,
+) -> None:
+    if series is None:
+        st.info("Chưa có bộ truyện nào. Hãy qua mục **Thư viện & Nhập EPUB** để thêm sách.")
+        return
+
+    chapters = list_chapters(series["id"])
+    if not chapters:
+        st.warning("Bộ truyện này chưa có chương nào.")
+        return
+
+    chapter_map = {c["id"]: c for c in chapters}
+    chapter_ids = [c["id"] for c in chapters]
+    chosen_cid = st.sidebar.selectbox(
+        "Chọn chương",
+        options=chapter_ids,
+        format_func=lambda cid: (
+            f"#{chapter_map[cid]['chapter_order']} · "
+            f"{chapter_map[cid]['title_vi'] or chapter_map[cid]['title_jp']} "
+            f"({chapter_map[cid]['translated_count']}/{chapter_map[cid]['paragraph_count']})"
+        ),
+    )
+    chapter = chapter_map[chosen_cid]
+
+    only_untranslated = st.sidebar.checkbox("Chỉ hiện đoạn chưa dịch", value=False)
+    page_size = st.sidebar.selectbox("Số đoạn mỗi trang", [10, 15, 25], index=0)
+
+    _render_sidebar_quick_glossary(series["id"])
+
+    glossary_terms = list_glossary(series["id"])
+
+    st.header(f"✍️ {series['title_vi'] or series['title_jp']}")
+    with st.expander("📘 Tên bộ truyện (JP ↔ VI)", expanded=not (series["title_vi"] or "").strip()):
+        b1, b2 = st.columns(2, gap="medium")
+        b1.caption("Tên gốc tiếng Nhật")
+        b1.markdown(
+            f'<div class="jp-para-box">{highlight_terms_html(series["title_jp"], glossary_terms)}</div>',
+            unsafe_allow_html=True,
+        )
+        with b2:
+            new_series_vi = st.text_input(
+                "Tên sách tiếng Việt",
+                value=series["title_vi"],
+                key=f"tr_series_vi_{series['id']}",
+                placeholder="Nhập hoặc bấm AI dịch tên sách...",
+            )
+            sb1, sb2 = st.columns(2)
+            if sb1.button("💾 Lưu tên sách", key=f"save_s_title_{series['id']}", use_container_width=True):
+                update_series(series["id"], series["title_jp"], new_series_vi, series["author"])
+                st.toast("Đã lưu tên bộ truyện!", icon="✅")
+                st.rerun()
+            if sb2.button("✨ AI dịch tên sách", key=f"ai_s_title_{series['id']}", use_container_width=True):
+                try:
+                    with st.spinner("Đang dịch tên bộ truyện..."):
+                        res_title = translate_titles_batch(
+                            [("series", series["title_jp"])],
+                            glossary_terms,
+                            **ai_settings.call_kwargs(),
+                        )
+                    translated_book = res_title.translations.get("series", "")
+                    if translated_book:
+                        update_series(series["id"], series["title_jp"], translated_book, series["author"])
+                        st.session_state.pop(f"tr_series_vi_{series['id']}", None)
+                        st.session_state.pop(f"series_vi_input_{series['id']}", None)
+                        st.session_state["last_ai_notice"] = (
+                            f"Đã dịch tên sách ({res_title.model}) · "
+                            f"Tokens: {res_title.input_tokens:,} in / {res_title.output_tokens:,} out"
+                        )
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Lỗi khi gọi AI: {exc}")
+
+    with st.container(border=True):
+        st.caption(f"Tiêu đề Chương #{chapter['chapter_order']} · Trạng thái: `{chapter['status']}`")
+        c_jp, c_vi = st.columns(2, gap="medium")
+        with c_jp:
+            st.markdown(
+                f'<div class="jp-para-box">{highlight_terms_html(chapter["title_jp"], glossary_terms)}</div>',
+                unsafe_allow_html=True,
+            )
+        with c_vi:
+            new_ch_vi = st.text_input(
+                "Tiêu đề chương tiếng Việt",
+                value=chapter["title_vi"],
+                key=f"ch_title_vi_{chapter['id']}",
+                label_visibility="collapsed",
+                placeholder="Nhập tiêu đề chương tiếng Việt...",
+            )
+            ch_ctrl1, ch_ctrl2, ch_ctrl3 = st.columns([1.2, 1, 1.2])
+            new_status = ch_ctrl1.selectbox(
+                "Trạng thái",
+                CHAPTER_STATUSES,
+                index=CHAPTER_STATUSES.index(chapter["status"]),
+                key=f"ch_status_{chapter['id']}",
+                label_visibility="collapsed",
+            )
+            if ch_ctrl2.button("💾 Lưu", key=f"save_ch_meta_{chapter['id']}", use_container_width=True):
+                update_chapter(chapter["id"], title_vi=new_ch_vi, status=new_status)
+                st.toast("Đã lưu tiêu đề & trạng thái chương!", icon="✅")
+                st.rerun()
+            if ch_ctrl3.button("✨ AI dịch tên", key=f"ai_ch_title_{chapter['id']}", use_container_width=True):
+                try:
+                    with st.spinner("Đang dịch tên chương..."):
+                        res_ch = translate_titles_batch(
+                            [("chapter", chapter["title_jp"])],
+                            glossary_terms,
+                            **ai_settings.call_kwargs(),
+                        )
+                    translated_ch = res_ch.translations.get("chapter", "")
+                    if translated_ch:
+                        update_chapter(chapter["id"], title_vi=translated_ch)
+                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
+                        st.session_state["last_ai_notice"] = (
+                            f"Đã dịch tên chương ({res_ch.model}) · "
+                            f"Tokens: {res_ch.input_tokens:,} in / {res_ch.output_tokens:,} out"
+                        )
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Lỗi khi gọi AI: {exc}")
+
+    total_paras = chapter["paragraph_count"] or 0
+    done_paras = chapter["translated_count"] or 0
+    st.progress((done_paras / total_paras) if total_paras else 0.0, text=f"Tiến độ chương: {done_paras}/{total_paras} đoạn")
+
+    all_matching = get_paragraphs(chapter["id"], only_untranslated=only_untranslated)
+    if not all_matching:
+        st.success("Không còn đoạn nào chưa dịch trong chương này!" if only_untranslated else "Chương này chưa có nội dung.")
+        return
+
+    total_pages = max(1, math.ceil(len(all_matching) / page_size))
+    page_key = f"page_ch_{chapter['id']}_{int(only_untranslated)}"
+    current_page = min(max(1, st.session_state.get(page_key, 1)), total_pages)
+    current_page = int(
+        st.number_input(
+            f"Trang (1 – {total_pages}, tổng {len(all_matching)} đoạn)",
+            min_value=1,
+            max_value=total_pages,
+            value=current_page,
+            step=1,
+        )
+    )
+    st.session_state[page_key] = current_page
+
+    start_idx = (current_page - 1) * page_size
+    page_paras = all_matching[start_idx : start_idx + page_size]
+
+    last_ai_notice = st.session_state.pop("last_ai_notice", None)
+    if last_ai_notice:
+        st.info(last_ai_notice)
+
+    if st.button("✨ AI dịch nháp trang này", help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh"):
+        targets = [p for p in page_paras if not (p["translated_text"] or "").strip()] if ai_settings.only_empty else page_paras
+        need_chapter_title = (
+            bool((chapter["title_jp"] or "").strip())
+            and (not ai_settings.only_empty or not (chapter["title_vi"] or "").strip())
+        )
+        if not targets and not need_chapter_title:
+            st.info("Tất cả các đoạn trên trang này và tiêu đề chương đã có bản dịch.")
+        else:
+            all_ch_paras = get_paragraphs(chapter["id"]) if only_untranslated else all_matching
+            first_order = targets[0]["para_order"] if targets else (all_ch_paras[-1]["para_order"] + 1 if all_ch_paras else 1)
+            context_paras = [
+                p for p in all_ch_paras
+                if p["para_order"] < first_order and (p["translated_text"] or "").strip()
+            ][-3:]
+            try:
+                chunk_size = 5
+                chunks = [targets[i : i + chunk_size] for i in range(0, len(targets), chunk_size)] or [[]]
+                progress = st.progress(0.0, text=f"Đang gọi {ai_settings.model}...")
+
+                total_saved = 0
+                total_in = 0
+                total_out = 0
+                matched_terms_max = 0
+                used_model = ai_settings.model
+                translated_title_done = False
+                running_context = list(context_paras)
+
+                for idx, chunk in enumerate(chunks, start=1):
+                    progress.progress(
+                        (idx - 1) / len(chunks),
+                        text=f"Đang dịch cụm {idx}/{len(chunks)} ({len(chunk)} đoạn) bằng {ai_settings.model}...",
+                    )
+                    res = translate_paragraphs_batch(
+                        chunk,
+                        glossary_terms,
+                        context_paragraphs=running_context,
+                        chapter_title_jp=chapter["title_jp"] if (need_chapter_title and idx == 1) else None,
+                        **ai_settings.call_kwargs(),
+                    )
+                    updates = [(pid, text, None) for pid, text in res.translations.items()]
+                    if updates:
+                        save_paragraphs_batch(updates)
+                        for pid in res.translations:
+                            st.session_state.pop(f"vi_{pid}", None)
+                        total_saved += len(updates)
+
+                        # Feed freshly translated pairs into the next chunk's context window.
+                        running_context = (
+                            running_context
+                            + [
+                                {"raw_text": p["raw_text"], "translated_text": res.translations[p["id"]]}
+                                for p in chunk
+                                if p["id"] in res.translations
+                            ]
+                        )[-3:]
+
+                    if res.chapter_title_vi:
+                        update_chapter(chapter["id"], title_vi=res.chapter_title_vi)
+                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
+                        translated_title_done = True
+
+                    total_in += res.input_tokens
+                    total_out += res.output_tokens
+                    matched_terms_max = max(matched_terms_max, res.matched_glossary_count)
+                    used_model = res.model
+                    progress.progress(idx / len(chunks), text=f"Đã xong {total_saved}/{len(targets)} đoạn...")
+
+                title_note = " + tên chương" if translated_title_done else ""
+                st.session_state["last_ai_notice"] = (
+                    f"AI đã dịch nháp {total_saved} đoạn{title_note} ({used_model}) · "
+                    f"Glossary khớp: {matched_terms_max} · "
+                    f"Tokens: {total_in:,} in / {total_out:,} out"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Lỗi khi gọi AI: {exc}")
+
+    with st.form(f"translate_form_{chapter['id']}_{current_page}"):
+        save_top = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary")
+
+        for p in page_paras:
+            col_jp, col_vi = st.columns(2, gap="medium")
+            with col_jp:
+                st.caption(f"Đoạn #{p['para_order']}")
+                highlighted = highlight_terms_html(p["raw_text"], glossary_terms)
+                st.markdown(f'<div class="jp-para-box">{highlighted}</div>', unsafe_allow_html=True)
+
+                matched = find_terms_in_text(p["raw_text"], glossary_terms)
+                if matched:
+                    summary_line = " | ".join(f"**{m['term_jp']}** → {m['term_vi']}" for m in matched)
+                    st.caption(f"Glossary: {summary_line}")
+
+            with col_vi:
+                st.caption("Bản dịch tiếng Việt")
+                height = max(90, min(260, len(p["raw_text"]) * 2))
+                st.text_area(
+                    label=f"Dịch đoạn {p['para_order']}",
+                    value=p["translated_text"],
+                    height=height,
+                    key=f"vi_{p['id']}",
+                    label_visibility="collapsed",
+                    placeholder="Nhập bản dịch tiếng Việt...",
+                )
+            st.divider()
+
+        save_bottom = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary", key="save_bottom_btn")
+
+    if save_top or save_bottom:
+        updates = [
+            (p["id"], st.session_state.get(f"vi_{p['id']}", ""), None)
+            for p in page_paras
+        ]
+        save_paragraphs_batch(updates)
+        st.toast(f"Đã lưu {len(updates)} đoạn văn!", icon="✅")
+        st.rerun()
+
+    nav_prev, _, nav_next = st.columns([1, 3, 1])
+    if nav_prev.button("⬅️ Trang trước", disabled=current_page <= 1, use_container_width=True):
+        st.session_state[page_key] = current_page - 1
+        st.rerun()
+    if nav_next.button("Trang sau ➡️", disabled=current_page >= total_pages, use_container_width=True):
+        st.session_state[page_key] = current_page + 1
+        st.rerun()
+
+
+def _glossary_to_csv(terms: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["term_jp", "term_vi", "category", "note"])
+    for t in terms:
+        writer.writerow([t["term_jp"], t["term_vi"], t["category"], t["note"]])
+    return buf.getvalue()
+
+
+def _import_glossary_csv(series_id: int, raw_bytes: bytes) -> int:
+    text = raw_bytes.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text))
+    count = 0
+    for row in reader:
+        jp = (row.get("term_jp") or "").strip()
+        vi = (row.get("term_vi") or "").strip()
+        if not jp or not vi:
+            continue
+        upsert_glossary_term(
+            series_id,
+            jp,
+            vi,
+            category=(row.get("category") or "other").strip(),
+            note=(row.get("note") or "").strip(),
+        )
+        count += 1
+    return count
+
+
+def _render_glossary_export_page(series: dict[str, Any] | None) -> None:
+    if series is None:
+        st.info("Chưa có bộ truyện nào.")
+        return
+
+    st.header(f"📘 Glossary & Xuất EPUB — {series['title_vi'] or series['title_jp']}")
+
+    col_glossary, col_export = st.columns([3, 2], gap="large")
+
+    with col_glossary:
+        st.subheader("Bảng thuật ngữ (Glossary)")
+        with st.form("manage_glossary_form", clear_on_submit=True):
+            g1, g2, g3 = st.columns([2, 2, 1])
+            jp = g1.text_input("Từ gốc JP *")
+            vi = g2.text_input("Từ dịch VN *")
+            cat = g3.selectbox("Loại", GLOSSARY_CATEGORIES)
+            note = st.text_input("Ghi chú ngữ cảnh / xưng hô")
+            if st.form_submit_button("Thêm / Cập nhật thuật ngữ", type="primary"):
+                if not jp.strip() or not vi.strip():
+                    st.warning("Vui lòng nhập đầy đủ từ JP và từ dịch VN.")
+                else:
+                    upsert_glossary_term(series["id"], jp, vi, cat, note)
+                    st.success(f"Đã lưu `{jp}` → `{vi}`")
+                    st.rerun()
+
+        terms = list_glossary(series["id"])
+        if terms:
+            st.download_button(
+                "⬇️ Tải Glossary (CSV)",
+                data=_glossary_to_csv(terms).encode("utf-8-sig"),
+                file_name=f"glossary_series_{series['id']}.csv",
+                mime="text/csv",
+            )
+            for t in terms:
+                r1, r2, r3, r4 = st.columns([2, 2, 2, 1])
+                r1.markdown(f"**{t['term_jp']}**")
+                r2.write(t["term_vi"])
+                r3.caption(f"[{t['category']}] {t['note']}".strip())
+                if r4.button("Xóa", key=f"del_g_{t['id']}"):
+                    delete_glossary_term(t["id"])
+                    st.rerun()
+        else:
+            st.info("Chưa có thuật ngữ nào cho bộ truyện này.")
+
+        with st.expander("Nhập hàng loạt từ CSV (`term_jp,term_vi,category,note`)"):
+            csv_file = st.file_uploader("Chọn file CSV", type=["csv"], key="csv_glossary_up")
+            if st.button("Nhập CSV") and csv_file is not None:
+                imported = _import_glossary_csv(series["id"], csv_file.getvalue())
+                st.success(f"Đã nhập/cập nhật {imported} thuật ngữ.")
+                st.rerun()
+
+    with col_export:
+        st.subheader("Xuất thành phẩm EPUB")
+        only_done = st.checkbox("Chỉ xuất các chương có trạng thái `done`", value=False)
+        include_raw = st.checkbox("Giữ lại text gốc cho các đoạn chưa dịch", value=True)
+
+        if st.button("📦 Đóng gói EPUB tiếng Việt", type="primary", use_container_width=True):
+            try:
+                exported_path = export_series_to_epub(
+                    series["id"],
+                    include_untranslated=include_raw,
+                    only_done_chapters=only_done,
+                )
+                st.session_state["last_exported_path"] = str(exported_path)
+                st.success(f"Đã xuất xong: `{exported_path.name}`")
+            except ValueError as err:
+                st.error(f"Không thể xuất EPUB: {err}")
+
+        last_path_str = st.session_state.get("last_exported_path")
+        if last_path_str and Path(last_path_str).is_file():
+            last_path = Path(last_path_str)
+            st.download_button(
+                "⬇️ Tải file EPUB về máy",
+                data=last_path.read_bytes(),
+                file_name=last_path.name,
+                mime="application/epub+zip",
+                use_container_width=True,
+            )
+
+
+def main() -> None:
+    st.set_page_config(page_title="LN Translator Local", page_icon="📖", layout="wide")
+    st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
+    init_db()
+
+    st.sidebar.title("📖 LN Translator")
+    nav_options = ["📚 Thư viện & Nhập EPUB", "✍️ Dịch Song Ngữ", "📘 Glossary & Xuất EPUB"]
+    pending_nav = st.session_state.pop("pending_nav_page", None)
+    if pending_nav in nav_options:
+        st.session_state["nav_page"] = pending_nav
+    elif st.session_state.get("nav_page") not in nav_options:
+        st.session_state["nav_page"] = nav_options[0]
+
+    page = st.sidebar.radio("Chức năng", nav_options, key="nav_page")
+
+    series_list = list_series()
+    active_series = _select_active_series(series_list)
+    ai_settings = _render_sidebar_ai_settings()
+
+    if page == nav_options[0]:
+        _render_library_page(series_list, ai_settings)
+    elif page == nav_options[1]:
+        _render_translate_page(active_series, ai_settings)
+    else:
+        _render_glossary_export_page(active_series)
+
+
+if __name__ == "__main__":
+    main()

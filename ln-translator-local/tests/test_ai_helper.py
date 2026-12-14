@@ -1,0 +1,235 @@
+"""Unit tests for `core.ai_helper` using a mocked Gemini client."""
+
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from core.ai_helper import (
+    PROVIDERS,
+    build_translation_prompt,
+    parse_translation_json,
+    resolve_api_key,
+    resolve_base_url,
+    translate_paragraphs_batch,
+    translate_titles_batch,
+)
+
+
+class _FakeModels:
+    def __init__(self, response_text: str) -> None:
+        self.calls: list[dict] = []
+        self._response_text = response_text
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(
+            text=self._response_text,
+            usage_metadata=SimpleNamespace(prompt_token_count=120, candidates_token_count=45),
+        )
+
+
+class _FakeClient:
+    def __init__(self, response_text: str) -> None:
+        self.models = _FakeModels(response_text)
+
+
+class AiHelperTests(unittest.TestCase):
+    def test_build_prompt_filters_only_matched_glossary_and_context(self) -> None:
+        prompt = build_translation_prompt(
+            [("1", "葵は笑った。")],
+            [{"term_jp": "葵", "term_vi": "Aoi", "note": "Nữ chính"}],
+            [("おはよう。", "Chào buổi sáng.")],
+        )
+        self.assertIn("葵 => Aoi (Nữ chính)", prompt)
+        self.assertIn("JP: おはよう。", prompt)
+        self.assertIn('"1": "葵は笑った。"', prompt)
+
+    def test_parse_translation_json_handles_markdown_fences(self) -> None:
+        raw = '```json\n{"1": "Aoi mỉm cười.", "2": "Bầu trời xanh."}\n```'
+        parsed = parse_translation_json(raw, ["1", "2"])
+        self.assertEqual(parsed, {"1": "Aoi mỉm cười.", "2": "Bầu trời xanh."})
+
+    def test_parse_translation_json_rejects_empty_values(self) -> None:
+        with self.assertRaisesRegex(ValueError, "rỗng"):
+            parse_translation_json('{"1": "OK", "2": "   "}', ["1", "2"])
+
+    def test_blocked_empty_response_raises_clear_error(self) -> None:
+        class _BlockedModels:
+            def generate_content(self, **_kwargs):
+                return SimpleNamespace(
+                    text="",
+                    candidates=[SimpleNamespace(finish_reason="SAFETY")],
+                    prompt_feedback=None,
+                )
+
+        blocked_client = SimpleNamespace(models=_BlockedModels())
+        with self.assertRaisesRegex(RuntimeError, "finish_reason=SAFETY"):
+            translate_paragraphs_batch(
+                [{"id": 1, "raw_text": "あなたが死ぬと"}],
+                [],
+                client=blocked_client,
+            )
+
+    def test_translate_paragraphs_batch_skips_images_and_uses_dynamic_glossary(self) -> None:
+        paragraphs = [
+            {"id": 10, "raw_text": "葵は学校へ向かった。"},
+            {"id": 11, "raw_text": "[IMAGE: illust01.jpg]"},
+            {"id": 12, "raw_text": "「待って！」"},
+        ]
+        glossary = [
+            {"term_jp": "葵", "term_vi": "Aoi", "note": ""},
+            {"term_jp": "魔王", "term_vi": "Ma Vương", "note": "Không xuất hiện trong batch"},
+        ]
+        context = [
+            {"raw_text": "朝になった。", "translated_text": "Trời đã sáng."},
+        ]
+        fake_client = _FakeClient(json.dumps({"1": "Aoi đi đến trường.", "2": '"Đợi đã!"'}))
+
+        result = translate_paragraphs_batch(
+            paragraphs,
+            glossary,
+            context_paragraphs=context,
+            client=fake_client,
+        )
+
+        self.assertEqual(result.translations[10], "Aoi đi đến trường.")
+        self.assertEqual(result.translations[11], "[IMAGE: illust01.jpg]")
+        self.assertEqual(result.translations[12], '"Đợi đã!"')
+        self.assertEqual(result.matched_glossary_count, 1)
+        self.assertEqual(result.input_tokens, 120)
+        self.assertEqual(result.output_tokens, 45)
+
+        sent_prompt = fake_client.models.calls[0]["contents"]
+        self.assertIn("葵 => Aoi", sent_prompt)
+        self.assertNotIn("魔王", sent_prompt)
+        self.assertNotIn("[IMAGE: illust01.jpg]", sent_prompt)
+
+    def test_translate_paragraphs_also_translates_chapter_title(self) -> None:
+        fake_client = _FakeClient(
+            json.dumps({"chapter_title": "Mở đầu: Cô gái từ bầu trời", "1": "Xin chào."})
+        )
+        res = translate_paragraphs_batch(
+            [{"id": 5, "raw_text": "こんにちは。"}],
+            [],
+            chapter_title_jp="プロローグ　空から落ちてきた少女",
+            client=fake_client,
+        )
+        self.assertEqual(res.chapter_title_vi, "Mở đầu: Cô gái từ bầu trời")
+        self.assertEqual(res.translations[5], "Xin chào.")
+
+    def test_translate_titles_batch_applies_glossary(self) -> None:
+        fake_client = _FakeClient(
+            json.dumps({"series": "Truyền thuyết về Aoi", "ch_1": "Chương 1: Cuộc gặp gỡ"})
+        )
+        res = translate_titles_batch(
+            [("series", "葵の物語"), ("ch_1", "第一章　出会い")],
+            [{"term_jp": "葵", "term_vi": "Aoi", "note": ""}],
+            client=fake_client,
+        )
+        self.assertEqual(res.translations["series"], "Truyền thuyết về Aoi")
+        self.assertEqual(res.translations["ch_1"], "Chương 1: Cuộc gặp gỡ")
+        self.assertEqual(res.matched_glossary_count, 1)
+
+    def test_resolve_api_key_prefers_explicit_or_env(self) -> None:
+        self.assertEqual(resolve_api_key("  secret-1  "), "secret-1")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "env-key", "OPENAI_API_KEY": "oa-key"}):
+            self.assertEqual(resolve_api_key(), "env-key")
+            self.assertEqual(resolve_api_key(provider="openai"), "oa-key")
+        # Local OpenAI-compatible endpoints do not force an API key.
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_api_key(provider="openai_compatible"), "")
+
+    def test_openai_provider_calls_chat_completions_and_parses_usage(self) -> None:
+        calls: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [{"message": {"content": '{"1": "Chào buổi sáng."}'}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 12},
+                },
+            )
+
+        res = translate_paragraphs_batch(
+            [{"id": 3, "raw_text": "おはよう。"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            http_post=fake_post,
+        )
+        self.assertEqual(res.provider, "openai")
+        self.assertEqual(res.translations[3], "Chào buổi sáng.")
+        self.assertEqual(res.input_tokens, 80)
+        self.assertEqual(res.output_tokens, 12)
+        self.assertEqual(calls[0]["url"], "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer sk-test")
+
+    def test_openai_compatible_retries_without_response_format_when_rejected(self) -> None:
+        attempts: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            attempts.append(dict(json))
+            if len(attempts) == 1:
+                return SimpleNamespace(
+                    status_code=400,
+                    text="response_format json_object is not supported",
+                    json=lambda: {},
+                )
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [{"message": {"content": '```json\n{"series": "Tiêu đề"}\n```'}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+                },
+            )
+
+        res = translate_titles_batch(
+            [("series", "タイトル")],
+            [],
+            provider="openai_compatible",
+            base_url="http://localhost:11434/v1/",
+            model="qwen2.5:7b",
+            http_post=fake_post,
+        )
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("response_format", attempts[0])
+        self.assertNotIn("response_format", attempts[1])
+        self.assertEqual(res.translations["series"], "Tiêu đề")
+        self.assertEqual(resolve_base_url(provider="openai"), PROVIDERS["openai"].default_base_url)
+
+    def test_transient_504_retries_once_and_succeeds(self) -> None:
+        class _FlakyModels:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_content(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("504 DEADLINE_EXCEEDED")
+                return SimpleNamespace(
+                    text='{"1": "Thành công sau retry."}',
+                    usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5),
+                )
+
+        flaky_client = SimpleNamespace(models=_FlakyModels())
+        with patch("core.ai_helper.time.sleep"):
+            res = translate_paragraphs_batch(
+                [{"id": 1, "raw_text": "テスト"}],
+                [],
+                client=flaky_client,
+            )
+        self.assertEqual(flaky_client.models.calls, 2)
+        self.assertEqual(res.translations[1], "Thành công sau retry.")
+
+
+if __name__ == "__main__":
+    unittest.main()
