@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local SQLite databases & EPUB books (LN Translator)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+**/data/raw_epubs/*
+!**/data/raw_epubs/.gitkeep
+**/data/exported_epubs/*
+!**/data/exported_epubs/.gitkeep
+**/data/exported_datasets/*
+!**/data/exported_datasets/.gitkeep

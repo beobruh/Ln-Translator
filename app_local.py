@@ -13,13 +13,17 @@ import streamlit as st
 
 from core.ai_helper import (
     DEFAULT_MODEL,
-    DEFAULT_PROVIDER,
     DEFAULT_THINKING_LEVEL,
     PROVIDERS,
     THINKING_LEVELS,
+    list_ollama_models,
+    prefilter_paragraphs,
+    recommended_batch_limits,
+    split_adaptive_batches,
     translate_paragraphs_batch,
     translate_titles_batch,
 )
+from core.dataset_exporter import export_series_training_jsonl
 from core.database import (
     create_series,
     delete_glossary_term,
@@ -29,16 +33,19 @@ from core.database import (
     list_chapters,
     list_glossary,
     list_series,
+    lookup_translation_memory,
     save_paragraphs_batch,
     update_chapter,
     update_chapters_titles,
     update_series,
+    update_series_character_sheet,
     upsert_glossary_term,
 )
 from core.epub_exporter import export_series_to_epub
 from core.epub_parser import import_epub_to_db
 from core.glossary import find_terms_in_text, highlight_terms_html
 
+DEFAULT_UI_PROVIDER = "ollama"
 RAW_EPUB_DIR = Path(__file__).resolve().parent / "data" / "raw_epubs"
 GLOSSARY_CATEGORIES = ("character", "place", "skill", "term", "other")
 CHAPTER_STATUSES = ("raw", "translating", "done")
@@ -135,7 +142,12 @@ def _ai_translate_series_titles(series: dict[str, Any], ai_settings: AISettings)
     total_chunks = math.ceil(len(items) / batch_size)
     for chunk_idx, start in enumerate(range(0, len(items), batch_size), start=1):
         chunk = items[start : start + batch_size]
-        res = translate_titles_batch(chunk, glossary, **ai_settings.call_kwargs())
+        res = translate_titles_batch(
+            chunk,
+            glossary,
+            character_sheet=series.get("character_sheet", ""),
+            **ai_settings.call_kwargs(),
+        )
         total_in += res.input_tokens
         total_out += res.output_tokens
         used_model = res.model
@@ -251,15 +263,23 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                     st.session_state[confirm_key] = True
                     st.rerun()
 
-            with st.expander("Sửa thông tin bộ truyện"):
+            with st.expander("Sửa thông tin bộ truyện & Hồ sơ nhân vật"):
                 with st.form(f"edit_series_{s['id']}"):
                     e1, e2, e3 = st.columns(3)
                     new_jp = e1.text_input("Tên gốc JP", value=s["title_jp"], key=f"series_jp_input_{s['id']}")
                     new_vi = e2.text_input("Tên tiếng Việt", value=s["title_vi"], key=f"series_vi_input_{s['id']}")
                     new_author = e3.text_input("Tác giả", value=s["author"], key=f"series_author_input_{s['id']}")
+                    new_sheet = st.text_area(
+                        "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — gửi kèm AI)",
+                        value=s.get("character_sheet", ""),
+                        height=95,
+                        key=f"series_sheet_input_{s['id']}",
+                        placeholder="Ví dụ: Nam chính (Boku) xưng 'tôi' với người lạ, 'tớ - cậu' với bạn; Luka gọi nam chính là 'anh'.",
+                    )
                     if st.form_submit_button("Cập nhật"):
                         if new_jp.strip():
-                            update_series(s["id"], new_jp, new_vi, new_author)
+                            update_series(s["id"], new_jp, new_vi, new_author, character_sheet=new_sheet)
+                            st.session_state.pop(f"tr_series_sheet_{s['id']}", None)
                             st.success("Đã cập nhật thông tin.")
                             st.rerun()
 
@@ -268,10 +288,11 @@ def _render_sidebar_ai_settings() -> AISettings:
     st.sidebar.divider()
     with st.sidebar.expander("🤖 Trợ lý AI (Dịch nháp)", expanded=False):
         provider_ids = list(PROVIDERS.keys())
+        default_idx = provider_ids.index(DEFAULT_UI_PROVIDER) if DEFAULT_UI_PROVIDER in provider_ids else 0
         provider = st.selectbox(
             "Nhà cung cấp API",
             options=provider_ids,
-            index=provider_ids.index(DEFAULT_PROVIDER),
+            index=default_idx,
             format_func=lambda pid: PROVIDERS[pid].label,
             key="ai_provider",
         )
@@ -283,27 +304,52 @@ def _render_sidebar_ai_settings() -> AISettings:
             st.session_state["ai_base_url"] = spec.default_base_url
             st.session_state["_prev_ai_provider"] = provider
 
-        key_hint = f"để trống nếu dùng {spec.env_key}" if spec.requires_api_key else "tùy chọn với server local"
-        api_key = st.text_input(
-            f"API Key ({key_hint})",
-            type="password",
-            key=f"ai_api_key_{provider}",
-        )
-        model_name = st.text_input("Model", key="ai_model_name")
-        st.caption("Gợi ý: " + ", ".join(f"`{m}`" for m in spec.suggested_models))
+        api_key = ""
+        if spec.id != "ollama":
+            key_hint = f"để trống nếu dùng {spec.env_key}" if spec.requires_api_key else "tùy chọn với server local"
+            api_key = st.text_input(
+                f"API Key ({key_hint})",
+                type="password",
+                key=f"ai_api_key_{provider}",
+            )
 
         base_url = ""
         if spec.id != "gemini":
             base_url = st.text_input("Base URL", key="ai_base_url")
 
+        if spec.id == "ollama":
+            if st.button("🔄 Lấy model đã cài trên Ollama", use_container_width=True):
+                try:
+                    found = list_ollama_models(base_url or spec.default_base_url)
+                    st.session_state["ollama_installed_models"] = found
+                    if not found:
+                        st.warning("Ollama đang chạy nhưng chưa tải model nào. Chạy `ollama pull qwen2.5:7b`.")
+                except Exception as exc:
+                    st.error(str(exc))
+
+            installed_models = st.session_state.get("ollama_installed_models") or []
+            if installed_models:
+                chosen_installed = st.selectbox(
+                    "Model đang có sẵn trong Ollama",
+                    options=installed_models,
+                    key="ollama_model_picker",
+                )
+                if st.button("Dùng model này", use_container_width=True):
+                    st.session_state["ai_model_name"] = chosen_installed
+                    st.rerun()
+
+        model_name = st.text_input("Model", key="ai_model_name")
+        st.caption("Gợi ý: " + ", ".join(f"`{m}`" for m in spec.suggested_models))
+
         thinking_level = DEFAULT_THINKING_LEVEL
         if spec.id == "gemini":
-            st.session_state.setdefault("ai_thinking_level", DEFAULT_THINKING_LEVEL)
+            if st.session_state.get("ai_thinking_level") not in THINKING_LEVELS:
+                st.session_state["ai_thinking_level"] = DEFAULT_THINKING_LEVEL
             thinking_level = st.selectbox(
                 "Mức suy luận (Thinking)",
                 options=THINKING_LEVELS,
                 key="ai_thinking_level",
-                help="`minimal` / `low` phản hồi nhanh & tiết kiệm token; `medium` suy nghĩ kỹ hơn.",
+                help="`low` phản hồi nhanh & tiết kiệm token; `medium` suy nghĩ kỹ hơn.",
             )
 
         only_empty = st.checkbox("Chỉ dịch các đoạn đang trống", value=True, key="ai_only_empty")
@@ -368,8 +414,12 @@ def _render_translate_page(
 
     glossary_terms = list_glossary(series["id"])
 
+    character_sheet = series.get("character_sheet", "")
     st.header(f"✍️ {series['title_vi'] or series['title_jp']}")
-    with st.expander("📘 Tên bộ truyện (JP ↔ VI)", expanded=not (series["title_vi"] or "").strip()):
+    with st.expander(
+        "📘 Tên bộ truyện & Hồ sơ nhân vật (Character Sheet)",
+        expanded=not (series["title_vi"] or "").strip(),
+    ):
         b1, b2 = st.columns(2, gap="medium")
         b1.caption("Tên gốc tiếng Nhật")
         b1.markdown(
@@ -394,6 +444,7 @@ def _render_translate_page(
                         res_title = translate_titles_batch(
                             [("series", series["title_jp"])],
                             glossary_terms,
+                            character_sheet=character_sheet,
                             **ai_settings.call_kwargs(),
                         )
                     translated_book = res_title.translations.get("series", "")
@@ -408,6 +459,19 @@ def _render_translate_page(
                         st.rerun()
                 except Exception as exc:
                     st.error(f"Lỗi khi gọi AI: {exc}")
+
+        new_sheet = st.text_area(
+            "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — tự gửi kèm khi dịch)",
+            value=character_sheet,
+            height=105,
+            key=f"tr_series_sheet_{series['id']}",
+            placeholder="Ví dụ:\n- Nhân vật chính (Boku): xưng 'tôi', thân thiết gọi Luka là 'cậu'.\n- Luka: xưng tên hoặc 'tôi', gọi nam chính là 'anh', giọng điềm tĩnh.",
+        )
+        if st.button("💾 Lưu Character Sheet", key=f"save_s_sheet_{series['id']}"):
+            update_series_character_sheet(series["id"], new_sheet)
+            st.session_state.pop(f"series_sheet_input_{series['id']}", None)
+            st.toast("Đã lưu Character Sheet!", icon="✅")
+            st.rerun()
 
     with st.container(border=True):
         st.caption(f"Tiêu đề Chương #{chapter['chapter_order']} · Trạng thái: `{chapter['status']}`")
@@ -443,6 +507,7 @@ def _render_translate_page(
                         res_ch = translate_titles_batch(
                             [("chapter", chapter["title_jp"])],
                             glossary_terms,
+                            character_sheet=character_sheet,
                             **ai_settings.call_kwargs(),
                         )
                     translated_ch = res_ch.translations.get("chapter", "")
@@ -503,11 +568,47 @@ def _render_translate_page(
                 if p["para_order"] < first_order and (p["translated_text"] or "").strip()
             ][-3:]
             try:
-                chunk_size = 5
-                chunks = [targets[i : i + chunk_size] for i in range(0, len(targets), chunk_size)] or [[]]
-                progress = st.progress(0.0, text=f"Đang gọi {ai_settings.model}...")
+                tm = lookup_translation_memory(series["id"])
+                local_resolved, ai_targets, passthru_cnt, tm_cnt = prefilter_paragraphs(
+                    targets,
+                    translation_memory=tm,
+                )
 
-                total_saved = 0
+                # If the chapter title is also being translated in this run, avoid calling AI twice for a heading paragraph.
+                heading_dup_ids: list[int] = []
+                clean_ch_title = (chapter["title_jp"] or "").strip()
+                if need_chapter_title and clean_ch_title:
+                    filtered_ai_targets = []
+                    for p in ai_targets:
+                        if str(p["raw_text"]).strip() == clean_ch_title:
+                            heading_dup_ids.append(int(p["id"]))
+                        else:
+                            filtered_ai_targets.append(p)
+                    ai_targets = filtered_ai_targets
+
+                total_goal = len(targets) + (1 if need_chapter_title else 0)
+                progress = st.progress(0.0, text="Đang kiểm tra bộ nhớ dịch & ký tự đặc biệt...")
+                live_box = st.empty()
+
+                saved_ids: set[int] = set()
+                streamed_lines: list[str] = []
+                para_order_by_id = {int(p["id"]): p["para_order"] for p in targets}
+
+                if local_resolved:
+                    save_paragraphs_batch([(pid, text, None) for pid, text in local_resolved.items()])
+                    for pid in local_resolved:
+                        st.session_state.pop(f"vi_{pid}", None)
+                        saved_ids.add(pid)
+                    progress.progress(
+                        min(1.0, len(saved_ids) / max(1, total_goal)),
+                        text=f"Đã xử lý cục bộ {len(saved_ids)} đoạn (0 token)...",
+                    )
+
+                max_chars, max_items = recommended_batch_limits(ai_settings.provider)
+                batches = split_adaptive_batches(ai_targets, max_chars=max_chars, max_items=max_items)
+                if need_chapter_title and not batches:
+                    batches = [[]]
+
                 total_in = 0
                 total_out = 0
                 matched_terms_max = 0
@@ -515,50 +616,72 @@ def _render_translate_page(
                 translated_title_done = False
                 running_context = list(context_paras)
 
-                for idx, chunk in enumerate(chunks, start=1):
+                def _refresh_progress(batch_idx: int, total_batches: int) -> None:
+                    done_items = len(saved_ids) + (1 if translated_title_done else 0)
                     progress.progress(
-                        (idx - 1) / len(chunks),
-                        text=f"Đang dịch cụm {idx}/{len(chunks)} ({len(chunk)} đoạn) bằng {ai_settings.model}...",
+                        min(1.0, done_items / max(1, total_goal)),
+                        text=f"Đang stream cụm {batch_idx}/{total_batches} ({used_model}) · Xong {len(saved_ids)}/{len(targets)} đoạn...",
                     )
+
+                for idx, batch in enumerate(batches, start=1):
+                    _refresh_progress(idx, len(batches))
+
+                    def on_para_done(pid: int, text: str, b_idx: int = idx, b_tot: int = len(batches)) -> None:
+                        save_paragraphs_batch([(pid, text, None)])
+                        st.session_state.pop(f"vi_{pid}", None)
+                        saved_ids.add(pid)
+                        order = para_order_by_id.get(pid, pid)
+                        streamed_lines.append(f"**Đoạn #{order}:** {text}")
+                        live_box.markdown("\n\n".join(streamed_lines[-8:]))
+                        _refresh_progress(b_idx, b_tot)
+
+                    def on_title_done(title_vi: str) -> None:
+                        nonlocal translated_title_done
+                        update_chapter(chapter["id"], title_vi=title_vi)
+                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
+                        translated_title_done = True
+                        if heading_dup_ids:
+                            save_paragraphs_batch([(pid, title_vi, None) for pid in heading_dup_ids])
+                            for pid in heading_dup_ids:
+                                st.session_state.pop(f"vi_{pid}", None)
+                                saved_ids.add(pid)
+                        streamed_lines.append(f"**Tiêu đề chương:** {title_vi}")
+                        live_box.markdown("\n\n".join(streamed_lines[-8:]))
+
                     res = translate_paragraphs_batch(
-                        chunk,
+                        batch,
                         glossary_terms,
                         context_paragraphs=running_context,
                         chapter_title_jp=chapter["title_jp"] if (need_chapter_title and idx == 1) else None,
+                        character_sheet=character_sheet,
+                        stream=True,
+                        on_paragraph=on_para_done,
+                        on_chapter_title=on_title_done,
                         **ai_settings.call_kwargs(),
                     )
-                    updates = [(pid, text, None) for pid, text in res.translations.items()]
-                    if updates:
-                        save_paragraphs_batch(updates)
-                        for pid in res.translations:
-                            st.session_state.pop(f"vi_{pid}", None)
-                        total_saved += len(updates)
 
-                        # Feed freshly translated pairs into the next chunk's context window.
-                        running_context = (
-                            running_context
-                            + [
-                                {"raw_text": p["raw_text"], "translated_text": res.translations[p["id"]]}
-                                for p in chunk
-                                if p["id"] in res.translations
-                            ]
-                        )[-3:]
-
-                    if res.chapter_title_vi:
-                        update_chapter(chapter["id"], title_vi=res.chapter_title_vi)
-                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
-                        translated_title_done = True
+                    # Feed freshly translated pairs into the next adaptive batch's context window.
+                    running_context = (
+                        running_context
+                        + [
+                            {"raw_text": p["raw_text"], "translated_text": res.translations[int(p["id"])]}
+                            for p in batch
+                            if int(p["id"]) in res.translations
+                        ]
+                    )[-3:]
 
                     total_in += res.input_tokens
                     total_out += res.output_tokens
                     matched_terms_max = max(matched_terms_max, res.matched_glossary_count)
                     used_model = res.model
-                    progress.progress(idx / len(chunks), text=f"Đã xong {total_saved}/{len(targets)} đoạn...")
 
+                progress.progress(1.0, text=f"Hoàn tất {len(saved_ids)}/{len(targets)} đoạn!")
                 title_note = " + tên chương" if translated_title_done else ""
+                local_total = passthru_cnt + tm_cnt + len(heading_dup_ids)
+                local_note = f" (tái sử dụng local: {local_total}, gọi AI: {len(batches)} lần)" if batches else f" (xử lý local 100%, 0 lần gọi AI)"
                 st.session_state["last_ai_notice"] = (
-                    f"AI đã dịch nháp {total_saved} đoạn{title_note} ({used_model}) · "
-                    f"Glossary khớp: {matched_terms_max} · "
+                    f"AI đã dịch nháp {len(saved_ids)} đoạn{title_note}{local_note} · "
+                    f"Model: {used_model} · Glossary khớp: {matched_terms_max} · "
                     f"Tokens: {total_in:,} in / {total_out:,} out"
                 )
                 st.rerun()
@@ -720,6 +843,32 @@ def _render_glossary_export_page(series: dict[str, Any] | None) -> None:
                 mime="application/epub+zip",
                 use_container_width=True,
             )
+
+        st.divider()
+        with st.expander("🧪 Xuất dữ liệu Fine-tune (Giai đoạn 2 — JSONL)"):
+            st.caption("Xuất các cặp Nhật–Việt bạn đã biên tập chuẩn thành file `.jsonl` (ChatML) để fine-tune QLoRA trên Kaggle/Colab về sau.")
+            ds_only_done = st.checkbox("Chỉ xuất chương đã đánh dấu `done`", value=True, key="ds_only_done")
+            if st.button("🧾 Tạo tập dữ liệu JSONL", use_container_width=True):
+                try:
+                    ds_path, ds_count = export_series_training_jsonl(
+                        series["id"],
+                        only_done_chapters=ds_only_done,
+                    )
+                    st.session_state["last_dataset_path"] = str(ds_path)
+                    st.success(f"Đã xuất {ds_count:,} mẫu huấn luyện: `{ds_path.name}`")
+                except ValueError as err:
+                    st.error(str(err))
+
+            last_ds_str = st.session_state.get("last_dataset_path")
+            if last_ds_str and Path(last_ds_str).is_file():
+                last_ds = Path(last_ds_str)
+                st.download_button(
+                    "⬇️ Tải file JSONL về máy",
+                    data=last_ds.read_bytes(),
+                    file_name=last_ds.name,
+                    mime="application/jsonl",
+                    use_container_width=True,
+                )
 
 
 def main() -> None:
