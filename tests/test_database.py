@@ -19,9 +19,11 @@ from core.database import (
     list_chapters,
     list_glossary,
     list_series,
+    lookup_translation_memory,
     save_paragraph_translation,
     update_chapter,
     update_chapters_titles,
+    update_series_character_sheet,
     upsert_glossary_term,
 )
 
@@ -70,6 +72,13 @@ class DatabaseTests(unittest.TestCase):
         updated = update_chapters_titles([(cid, "Chương 1: Đã đổi tên")], db_path=self.db_path)
         self.assertEqual(updated, 1)
         self.assertEqual(list_chapters(sid, db_path=self.db_path)[0]["title_vi"], "Chương 1: Đã đổi tên")
+
+        update_series_character_sheet(sid, "Nam chính xưng tôi.", db_path=self.db_path)
+        self.assertEqual(get_series(sid, db_path=self.db_path)["character_sheet"], "Nam chính xưng tôi.")
+
+        tm = lookup_translation_memory(sid, db_path=self.db_path)
+        self.assertEqual(tm["第一章"], "Chương 1: Đã đổi tên")
+        self.assertEqual(tm["「おはよう」と彼女は言った。"], '"Chào buổi sáng," cô nói.')
 
     def test_glossary_upsert_and_cascade_delete(self) -> None:
         sid = create_series("テスト作品", db_path=self.db_path)

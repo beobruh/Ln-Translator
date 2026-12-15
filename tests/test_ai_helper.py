@@ -11,9 +11,15 @@ from unittest.mock import patch
 from core.ai_helper import (
     PROVIDERS,
     build_translation_prompt,
+    is_passthru_line,
+    list_ollama_models,
+    parse_tagged_translations,
     parse_translation_json,
+    prefilter_paragraphs,
+    recommended_batch_limits,
     resolve_api_key,
     resolve_base_url,
+    split_adaptive_batches,
     translate_paragraphs_batch,
     translate_titles_batch,
 )
@@ -43,10 +49,91 @@ class AiHelperTests(unittest.TestCase):
             [("1", "葵は笑った。")],
             [{"term_jp": "葵", "term_vi": "Aoi", "note": "Nữ chính"}],
             [("おはよう。", "Chào buổi sáng.")],
+            character_sheet="Aoi gọi nam chính là 'cậu'.",
         )
+        self.assertIn("Aoi gọi nam chính là 'cậu'.", prompt)
         self.assertIn("葵 => Aoi (Nữ chính)", prompt)
         self.assertIn("JP: おはよう。", prompt)
-        self.assertIn('"1": "葵は笑った。"', prompt)
+        self.assertIn("<<<1>>>\n葵は笑った。", prompt)
+
+    def test_prefilter_and_adaptive_batching(self) -> None:
+        self.assertTrue(is_passthru_line("***"))
+        self.assertTrue(is_passthru_line("─────"))
+        self.assertTrue(is_passthru_line("[IMAGE: a.jpg]"))
+        self.assertFalse(is_passthru_line("「はい」"))
+
+        paras = [
+            {"id": 1, "raw_text": "第一章　始まり"},
+            {"id": 2, "raw_text": "───"},
+            {"id": 3, "raw_text": "あ" * 1500},
+            {"id": 4, "raw_text": "い" * 1500},
+            {"id": 5, "raw_text": "う" * 100},
+        ]
+        resolved, remaining, pass_cnt, tm_cnt = prefilter_paragraphs(
+            paras,
+            translation_memory={"第一章　始まり": "Chương 1: Khởi đầu"},
+        )
+        self.assertEqual(resolved, {1: "Chương 1: Khởi đầu", 2: "───"})
+        self.assertEqual(pass_cnt, 1)
+        self.assertEqual(tm_cnt, 1)
+        self.assertEqual([p["id"] for p in remaining], [3, 4, 5])
+
+        batches = split_adaptive_batches(remaining, max_chars=2500, max_items=20)
+        self.assertEqual([[p["id"] for p in b] for b in batches], [[3], [4, 5]])
+
+    def test_parse_tagged_translations_and_json_fallback(self) -> None:
+        tagged = "<<<1>>>\nDòng một.\n<<<2>>>\nDòng hai."
+        self.assertEqual(parse_tagged_translations(tagged, ["1", "2"]), {"1": "Dòng một.", "2": "Dòng hai."})
+        self.assertEqual(parse_tagged_translations('{"1": "Một"}', ["1"]), {"1": "Một"})
+
+    def test_gemini_streaming_emits_items_incrementally(self) -> None:
+        class _StreamModels:
+            def generate_content_stream(self, **_kwargs):
+                yield SimpleNamespace(text="<<<1>>>\nXin ", usage_metadata=None)
+                yield SimpleNamespace(text="chào.\n<<<", usage_metadata=None)
+                yield SimpleNamespace(
+                    text="2>>>\nTạm biệt.",
+                    usage_metadata=SimpleNamespace(prompt_token_count=90, candidates_token_count=20),
+                )
+
+        stream_client = SimpleNamespace(models=_StreamModels())
+        emitted: list[tuple[int, str]] = []
+        res = translate_paragraphs_batch(
+            [{"id": 10, "raw_text": "こんにちは。"}, {"id": 11, "raw_text": "さようなら。"}],
+            [],
+            on_paragraph=lambda pid, txt: emitted.append((pid, txt)),
+            client=stream_client,
+        )
+        self.assertEqual(emitted, [(10, "Xin chào."), (11, "Tạm biệt.")])
+        self.assertEqual(res.translations, {10: "Xin chào.", 11: "Tạm biệt."})
+        self.assertEqual(res.input_tokens, 90)
+        self.assertEqual(res.output_tokens, 20)
+
+    def test_openai_sse_streaming_parses_deltas(self) -> None:
+        sse_lines = [
+            'data: {"choices": [{"delta": {"content": "<<<1>>>\\n"}}]}',
+            'data: {"choices": [{"delta": {"content": "Chào buổi sáng."}}]}',
+            'data: {"choices": [{"delta": {"content": ""}}], "usage": {"prompt_tokens": 55, "completion_tokens": 14}}',
+            "data: [DONE]",
+        ]
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            self.assertTrue(stream)
+            self.assertTrue(json["stream"])
+            return SimpleNamespace(status_code=200, text="", iter_lines=lambda decode_unicode=True: iter(sse_lines))
+
+        emitted: list[tuple[int, str]] = []
+        res = translate_paragraphs_batch(
+            [{"id": 7, "raw_text": "おはよう。"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+            on_paragraph=lambda pid, txt: emitted.append((pid, txt)),
+            http_post=fake_post,
+        )
+        self.assertEqual(emitted, [(7, "Chào buổi sáng.")])
+        self.assertEqual(res.input_tokens, 55)
+        self.assertEqual(res.output_tokens, 14)
 
     def test_parse_translation_json_handles_markdown_fences(self) -> None:
         raw = '```json\n{"1": "Aoi mỉm cười.", "2": "Bầu trời xanh."}\n```'
@@ -146,8 +233,8 @@ class AiHelperTests(unittest.TestCase):
     def test_openai_provider_calls_chat_completions_and_parses_usage(self) -> None:
         calls: list[dict] = []
 
-        def fake_post(url, headers=None, json=None, timeout=None):
-            calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout, "stream": stream})
             return SimpleNamespace(
                 status_code=200,
                 text="",
@@ -175,7 +262,7 @@ class AiHelperTests(unittest.TestCase):
     def test_openai_compatible_retries_without_response_format_when_rejected(self) -> None:
         attempts: list[dict] = []
 
-        def fake_post(url, headers=None, json=None, timeout=None):
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
             attempts.append(dict(json))
             if len(attempts) == 1:
                 return SimpleNamespace(
@@ -229,6 +316,35 @@ class AiHelperTests(unittest.TestCase):
             )
         self.assertEqual(flaky_client.models.calls, 2)
         self.assertEqual(res.translations[1], "Thành công sau retry.")
+
+    def test_ollama_helpers_strip_think_and_handle_offline(self) -> None:
+        import requests
+
+        self.assertEqual(recommended_batch_limits("ollama"), (900, 8))
+        self.assertEqual(recommended_batch_limits("gemini"), (2500, 20))
+
+        models = list_ollama_models(
+            "http://localhost:11434/v1",
+            http_get=lambda url, timeout=3.0: SimpleNamespace(
+                status_code=200,
+                json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "translategemma:4b"}]},
+            ),
+        )
+        self.assertEqual(models, ["qwen2.5:7b", "translategemma:4b"])
+
+        tagged_with_think = "<think>suy nghi linh tinh</think>\n<<<1>>>\n<think>them</think>Bản dịch sạch."
+        self.assertEqual(parse_tagged_translations(tagged_with_think, ["1"]), {"1": "Bản dịch sạch."})
+
+        def offline_post(*_args, **_kwargs):
+            raise requests.ConnectionError("Connection refused")
+
+        with self.assertRaisesRegex(RuntimeError, "Không kết nối được tới Ollama"):
+            translate_paragraphs_batch(
+                [{"id": 1, "raw_text": "テスト"}],
+                [],
+                provider="ollama",
+                http_post=offline_post,
+            )
 
 
 if __name__ == "__main__":

@@ -46,5 +46,8 @@ ln-translator-local/
 
 ## Tích hợp AI dịch nháp (Đa nhà cung cấp)
 - Tạo file `.env` từ [.env.example](.env.example) và điền key tương ứng (`GEMINI_API_KEY`, `OPENAI_API_KEY`, hoặc `CUSTOM_AI_API_KEY` + `CUSTOM_AI_BASE_URL`), hoặc nhập trực tiếp trong mục **🤖 Trợ lý AI** ở thanh bên.
-- Hỗ trợ chuyển đổi nhanh giữa **Google Gemini** (có tùy chỉnh mức suy luận `minimal` / `low` / `medium`), **OpenAI (ChatGPT)** và các endpoint tương thích OpenAI (Ollama local, DeepSeek, OpenRouter...).
-- Khi bấm **✨ AI dịch nháp trang này**, hệ thống tự lọc chỉ các thuật ngữ Glossary xuất hiện trong trang đó và gửi kèm tối đa 3 đoạn dịch liền trước để tiết kiệm token.
+- Hỗ trợ chuyển đổi nhanh giữa **Google Gemini** (tùy chỉnh mức suy luận `low` / `medium`), **OpenAI (ChatGPT)** và các endpoint tương thích OpenAI (Ollama local, DeepSeek, OpenRouter...).
+- Khi bấm **✨ AI dịch nháp trang này**, hệ thống:
+  1. Tự bỏ qua ảnh/ký tự ngăn cảnh và tái sử dụng bản dịch trùng khớp sẵn có trong bộ truyện (0 token).
+  2. Tự lọc chỉ các thuật ngữ Glossary xuất hiện trong trang đó, kẹp thêm **Character Sheet** (quy tắc xưng hô) và tối đa 3 đoạn dịch liền trước.
+  3. Gom cụm linh hoạt theo ngân sách ký tự (`~2.500` ký tự / tối đa `20` đoạn mỗi lần gọi) và **stream từng câu** trực tiếp lên màn hình.

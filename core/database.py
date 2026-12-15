@@ -17,11 +17,12 @@ VALID_CHAPTER_STATUSES = frozenset({"raw", "translating", "done"})
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS series (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    title_jp    TEXT NOT NULL,
-    title_vi    TEXT NOT NULL DEFAULT '',
-    author      TEXT NOT NULL DEFAULT '',
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    title_jp        TEXT NOT NULL,
+    title_vi        TEXT NOT NULL DEFAULT '',
+    author          TEXT NOT NULL DEFAULT '',
+    character_sheet TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS chapters (
@@ -96,9 +97,12 @@ def _rows_to_dicts(rows: Sequence[sqlite3.Row]) -> list[dict[str, Any]]:
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    """Create database tables and indexes if they do not exist yet."""
+    """Create database tables and indexes if they do not exist yet, and migrate columns."""
     with get_connection(db_path) as conn:
         conn.executescript(_SCHEMA_SQL)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(series)").fetchall()}
+        if "character_sheet" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN character_sheet TEXT NOT NULL DEFAULT ''")
 
 
 # ---------------------------------------------------------------------------
@@ -109,13 +113,14 @@ def create_series(
     title_jp: str,
     title_vi: str = "",
     author: str = "",
+    character_sheet: str = "",
     db_path: Path | str | None = None,
 ) -> int:
     """Insert a new series and return its generated id."""
     with get_connection(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO series (title_jp, title_vi, author) VALUES (?, ?, ?)",
-            (title_jp.strip(), title_vi.strip(), author.strip()),
+            "INSERT INTO series (title_jp, title_vi, author, character_sheet) VALUES (?, ?, ?, ?)",
+            (title_jp.strip(), title_vi.strip(), author.strip(), character_sheet.strip()),
         )
         return int(cur.lastrowid)
 
@@ -154,13 +159,34 @@ def update_series(
     title_jp: str,
     title_vi: str,
     author: str,
+    character_sheet: str | None = None,
     db_path: Path | str | None = None,
 ) -> bool:
-    """Update metadata for an existing series. Returns True if a row was updated."""
+    """Update metadata (and optionally character sheet) for an existing series."""
+    with get_connection(db_path) as conn:
+        if character_sheet is None:
+            cur = conn.execute(
+                "UPDATE series SET title_jp = ?, title_vi = ?, author = ? WHERE id = ?",
+                (title_jp.strip(), title_vi.strip(), author.strip(), series_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE series SET title_jp = ?, title_vi = ?, author = ?, character_sheet = ? WHERE id = ?",
+                (title_jp.strip(), title_vi.strip(), author.strip(), character_sheet.strip(), series_id),
+            )
+        return cur.rowcount > 0
+
+
+def update_series_character_sheet(
+    series_id: int,
+    character_sheet: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Update only the character sheet / pronoun rules for a series."""
     with get_connection(db_path) as conn:
         cur = conn.execute(
-            "UPDATE series SET title_jp = ?, title_vi = ?, author = ? WHERE id = ?",
-            (title_jp.strip(), title_vi.strip(), author.strip(), series_id),
+            "UPDATE series SET character_sheet = ? WHERE id = ?",
+            (character_sheet.strip(), series_id),
         )
         return cur.rowcount > 0
 
@@ -418,3 +444,64 @@ def delete_glossary_term(term_id: int, db_path: Path | str | None = None) -> boo
     with get_connection(db_path) as conn:
         cur = conn.execute("DELETE FROM glossary WHERE id = ?", (term_id,))
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Local Translation Memory (0-token exact reuse)
+# ---------------------------------------------------------------------------
+
+def lookup_translation_memory(
+    series_id: int,
+    *,
+    min_paragraph_len: int = 12,
+    db_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Return `{raw_jp: translated_vi}` from existing series/chapter titles and non-short paragraphs."""
+    tm: dict[str, str] = {}
+    with get_connection(db_path) as conn:
+        # 1. Exact paragraph translations (skip short ambiguous lines like 「はい」)
+        para_rows = conn.execute(
+            """
+            SELECT p.raw_text, p.translated_text
+            FROM paragraphs p
+            JOIN chapters c ON c.id = p.chapter_id
+            WHERE c.series_id = ?
+              AND TRIM(p.translated_text) <> ''
+              AND LENGTH(TRIM(p.raw_text)) >= ?
+            ORDER BY p.id ASC
+            """,
+            (series_id, min_paragraph_len),
+        ).fetchall()
+        for row in para_rows:
+            raw = row["raw_text"].strip()
+            vi = row["translated_text"].strip()
+            if raw and vi and raw not in tm:
+                tm[raw] = vi
+
+        # 2. Translated chapter titles (any length: avoids re-translating heading paragraph #1)
+        ch_rows = conn.execute(
+            """
+            SELECT title_jp, title_vi
+            FROM chapters
+            WHERE series_id = ? AND TRIM(title_jp) <> '' AND TRIM(title_vi) <> ''
+            """,
+            (series_id,),
+        ).fetchall()
+        for row in ch_rows:
+            jp = row["title_jp"].strip()
+            vi = row["title_vi"].strip()
+            if jp and vi and jp not in tm:
+                tm[jp] = vi
+
+        # 3. Translated series title
+        s_row = conn.execute(
+            "SELECT title_jp, title_vi FROM series WHERE id = ?",
+            (series_id,),
+        ).fetchone()
+        if s_row:
+            jp = (s_row["title_jp"] or "").strip()
+            vi = (s_row["title_vi"] or "").strip()
+            if jp and vi and jp not in tm:
+                tm[jp] = vi
+
+    return tm
