@@ -13,10 +13,18 @@ import streamlit as st
 
 from core.ai_helper import (
     DEFAULT_MODEL,
+    DEFAULT_QUOTE_STYLE,
+    DEFAULT_TERM_MODE,
     DEFAULT_THINKING_LEVEL,
     PROVIDERS,
+    QUOTE_STYLES,
+    TERM_MODES,
     THINKING_LEVELS,
+    audit_translation_issues,
+    detect_unregistered_katakana,
+    extract_glossary_with_ai,
     list_ollama_models,
+    normalize_dialogue_quotes,
     prefilter_paragraphs,
     recommended_batch_limits,
     split_adaptive_batches,
@@ -72,25 +80,60 @@ _CUSTOM_CSS = """
 """
 
 
+def _nav_mem() -> dict[str, Any]:
+    """Return persistent non-widget navigation dictionary across page/filter reruns."""
+    return st.session_state.setdefault(
+        "_nav_memory",
+        {
+            "chapter_by_series": {},
+            "only_untranslated_by_series": {},
+            "page_size_by_series": {},
+            "page_all": {},
+            "page_un": {},
+            "last_filter_by_ch": {},
+        },
+    )
+
+
+def _rev_map(bucket: str) -> dict[Any, int]:
+    """Return mutable revision counter map stored outside Streamlit widget keys."""
+    revs = st.session_state.setdefault("_widget_revs", {})
+    return revs.setdefault(bucket, {})
+
+
+def _get_rev(bucket: str, item_id: Any) -> int:
+    return int(_rev_map(bucket).get(item_id, 0))
+
+
+def _bump_rev(bucket: str, item_id: Any) -> int:
+    rmap = _rev_map(bucket)
+    nxt = int(rmap.get(item_id, 0)) + 1
+    rmap[item_id] = nxt
+    return nxt
+
+
 def _select_active_series(series_list: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Resolve and persist the active series selection in `st.session_state`."""
     if not series_list:
         return None
 
     id_to_series = {s["id"]: s for s in series_list}
-    current_id = st.session_state.get("selected_series_id")
-    if current_id not in id_to_series:
-        current_id = series_list[0]["id"]
-        st.session_state["selected_series_id"] = current_id
-
     options = [s["id"] for s in series_list]
+    nav_mem = _nav_mem()
+    pending_id = st.session_state.pop("pending_series_id", None)
+    if pending_id in id_to_series:
+        st.session_state["selected_series_id"] = pending_id
+    elif st.session_state.get("selected_series_id") not in id_to_series:
+        saved_sid = nav_mem.get("series_id")
+        st.session_state["selected_series_id"] = saved_sid if saved_sid in id_to_series else options[0]
+
     chosen_id = st.sidebar.selectbox(
         "Bộ truyện đang chọn",
         options=options,
-        index=options.index(current_id),
+        key="selected_series_id",
         format_func=lambda sid: id_to_series[sid]["title_vi"] or id_to_series[sid]["title_jp"],
     )
-    st.session_state["selected_series_id"] = chosen_id
+    nav_mem["series_id"] = chosen_id
     return id_to_series[chosen_id]
 
 
@@ -104,6 +147,8 @@ class AISettings:
     base_url: str
     thinking_level: str
     only_empty: bool
+    quote_style: str = DEFAULT_QUOTE_STYLE
+    term_mode: str = DEFAULT_TERM_MODE
 
     def call_kwargs(self) -> dict[str, Any]:
         return {
@@ -155,16 +200,17 @@ def _ai_translate_series_titles(series: dict[str, Any], ai_settings: AISettings)
         if "series" in res.translations:
             update_series(series["id"], series["title_jp"], res.translations["series"], series["author"])
             st.session_state.pop(f"series_vi_input_{series['id']}", None)
-            st.session_state.pop(f"tr_series_vi_{series['id']}", None)
+            _bump_rev("series_vi", series["id"])
 
         ch_updates: list[tuple[int, str]] = []
         for key, title_vi in res.translations.items():
             if key in ch_by_key:
                 ch_id = ch_by_key[key]["id"]
                 ch_updates.append((ch_id, title_vi))
-                st.session_state.pop(f"ch_title_vi_{ch_id}", None)
+                _bump_rev("ch_title", ch_id)
         if ch_updates:
             update_chapters_titles(ch_updates)
+            _bump_rev("ch_picker", series["id"])
 
         translated_count += len(res.translations)
         progress_bar.progress(chunk_idx / total_chunks, text=f"Đã dịch {translated_count}/{len(items)} tiêu đề...")
@@ -198,7 +244,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                 dest.write_bytes(uploaded.getvalue())
                 with st.spinner("Đang đọc EPUB và tách chương..."):
                     summary = import_epub_to_db(dest, title_vi=custom_title_vi)
-                st.session_state["selected_series_id"] = summary["series_id"]
+                st.session_state["pending_series_id"] = summary["series_id"]
                 st.success(
                     f"Đã nhập **{summary['title_jp']}** "
                     f"({summary['chapters_imported']} chương, {summary['paragraphs_imported']} đoạn văn)."
@@ -216,7 +262,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                     st.warning("Tên gốc tiếng Nhật không được để trống.")
                 else:
                     sid = create_series(t_jp, t_vi, author)
-                    st.session_state["selected_series_id"] = sid
+                    st.session_state["pending_series_id"] = sid
                     st.success("Đã tạo bộ truyện mới.")
                     st.rerun()
 
@@ -243,7 +289,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
 
             with top_right:
                 if st.button("Mở dịch", key=f"open_s_{s['id']}", use_container_width=True):
-                    st.session_state["selected_series_id"] = s["id"]
+                    st.session_state["pending_series_id"] = s["id"]
                     st.session_state["pending_nav_page"] = "✍️ Dịch Song Ngữ"
                     st.rerun()
 
@@ -352,6 +398,18 @@ def _render_sidebar_ai_settings() -> AISettings:
                 help="`low` phản hồi nhanh & tiết kiệm token; `medium` suy nghĩ kỹ hơn.",
             )
 
+        quote_style = st.selectbox(
+            "Kiểu ngoặc thoại",
+            options=list(QUOTE_STYLES.keys()),
+            format_func=lambda q: QUOTE_STYLES[q][0],
+            key="ai_quote_style",
+        )
+        term_mode = st.selectbox(
+            "Xử lý thuật ngữ",
+            options=list(TERM_MODES.keys()),
+            format_func=lambda t: TERM_MODES[t],
+            key="ai_term_mode",
+        )
         only_empty = st.checkbox("Chỉ dịch các đoạn đang trống", value=True, key="ai_only_empty")
 
     return AISettings(
@@ -361,6 +419,8 @@ def _render_sidebar_ai_settings() -> AISettings:
         base_url=base_url.strip() or spec.default_base_url,
         thinking_level=thinking_level,
         only_empty=only_empty,
+        quote_style=quote_style,
+        term_mode=term_mode,
     )
 
 
@@ -371,7 +431,7 @@ def _render_sidebar_quick_glossary(series_id: int) -> None:
         term_jp = st.text_input("Từ gốc (JP)")
         term_vi = st.text_input("Nghĩa / Tên dịch (VN)")
         category = st.selectbox("Phân loại", GLOSSARY_CATEGORIES)
-        note = st.text_input("Ghi chú xưng hô")
+        note = st.text_input("Ghi chú xưng hô / giải nghĩa thuật ngữ")
         if st.form_submit_button("Lưu thuật ngữ"):
             if not term_jp.strip() or not term_vi.strip():
                 st.sidebar.warning("Cần nhập cả từ JP và nghĩa VN.")
@@ -396,19 +456,43 @@ def _render_translate_page(
 
     chapter_map = {c["id"]: c for c in chapters}
     chapter_ids = [c["id"] for c in chapters]
+    nav_mem = _nav_mem()
+    ch_by_s = nav_mem.setdefault("chapter_by_series", {})
+    ch_widget_key = f"selected_ch_s_{series['id']}_r{_get_rev('ch_picker', series['id'])}"
+    if st.session_state.get(ch_widget_key) not in chapter_map:
+        saved_cid = ch_by_s.get(series["id"])
+        st.session_state[ch_widget_key] = saved_cid if saved_cid in chapter_map else chapter_ids[0]
+
     chosen_cid = st.sidebar.selectbox(
         "Chọn chương",
         options=chapter_ids,
+        key=ch_widget_key,
+        # Keep option labels independent of paragraph progress so edits never invalidate browser selection state.
         format_func=lambda cid: (
             f"#{chapter_map[cid]['chapter_order']} · "
-            f"{chapter_map[cid]['title_vi'] or chapter_map[cid]['title_jp']} "
-            f"({chapter_map[cid]['translated_count']}/{chapter_map[cid]['paragraph_count']})"
+            f"{chapter_map[cid]['title_vi'] or chapter_map[cid]['title_jp']}"
         ),
     )
+    ch_by_s[series["id"]] = chosen_cid
     chapter = chapter_map[chosen_cid]
+    st.sidebar.caption(
+        f"Tiến độ chương #{chapter['chapter_order']}: "
+        f"{chapter['translated_count']}/{chapter['paragraph_count']} đoạn"
+    )
 
-    only_untranslated = st.sidebar.checkbox("Chỉ hiện đoạn chưa dịch", value=False)
-    page_size = st.sidebar.selectbox("Số đoạn mỗi trang", [10, 15, 25], index=0)
+    un_by_s = nav_mem.setdefault("only_untranslated_by_series", {})
+    un_key = f"only_untranslated_s_{series['id']}"
+    if un_key not in st.session_state:
+        st.session_state[un_key] = bool(un_by_s.get(series["id"], False))
+    only_untranslated = st.sidebar.checkbox("Chỉ hiện đoạn chưa dịch", key=un_key)
+    un_by_s[series["id"]] = bool(only_untranslated)
+
+    ps_by_s = nav_mem.setdefault("page_size_by_series", {})
+    ps_key = f"page_size_s_{series['id']}"
+    if st.session_state.get(ps_key) not in (10, 15, 25):
+        st.session_state[ps_key] = ps_by_s.get(series["id"], 10)
+    page_size = st.sidebar.selectbox("Số đoạn mỗi trang", [10, 15, 25], key=ps_key)
+    ps_by_s[series["id"]] = page_size
 
     _render_sidebar_quick_glossary(series["id"])
 
@@ -430,7 +514,7 @@ def _render_translate_page(
             new_series_vi = st.text_input(
                 "Tên sách tiếng Việt",
                 value=series["title_vi"],
-                key=f"tr_series_vi_{series['id']}",
+                key=f"tr_series_vi_{series['id']}_r{_get_rev('series_vi', series['id'])}",
                 placeholder="Nhập hoặc bấm AI dịch tên sách...",
             )
             sb1, sb2 = st.columns(2)
@@ -450,7 +534,7 @@ def _render_translate_page(
                     translated_book = res_title.translations.get("series", "")
                     if translated_book:
                         update_series(series["id"], series["title_jp"], translated_book, series["author"])
-                        st.session_state.pop(f"tr_series_vi_{series['id']}", None)
+                        _bump_rev("series_vi", series["id"])
                         st.session_state.pop(f"series_vi_input_{series['id']}", None)
                         st.session_state["last_ai_notice"] = (
                             f"Đã dịch tên sách ({res_title.model}) · "
@@ -464,14 +548,51 @@ def _render_translate_page(
             "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — tự gửi kèm khi dịch)",
             value=character_sheet,
             height=105,
-            key=f"tr_series_sheet_{series['id']}",
+            key=f"tr_series_sheet_{series['id']}_r{_get_rev('series_sheet', series['id'])}",
             placeholder="Ví dụ:\n- Nhân vật chính (Boku): xưng 'tôi', thân thiết gọi Luka là 'cậu'.\n- Luka: xưng tên hoặc 'tôi', gọi nam chính là 'anh', giọng điềm tĩnh.",
         )
-        if st.button("💾 Lưu Character Sheet", key=f"save_s_sheet_{series['id']}"):
+        sc1, sc2 = st.columns([1, 1.3])
+        if sc1.button("💾 Lưu Character Sheet", key=f"save_s_sheet_{series['id']}", use_container_width=True):
             update_series_character_sheet(series["id"], new_sheet)
             st.session_state.pop(f"series_sheet_input_{series['id']}", None)
             st.toast("Đã lưu Character Sheet!", icon="✅")
             st.rerun()
+        if sc2.button(
+            "✨ AI quét tên nhân vật & Glossary (từ chương này)",
+            key=f"ai_scan_glossary_{series['id']}_{chapter['id']}",
+            help="Đọc các đoạn trong chương (và bản dịch sẵn có) để tự trích Glossary & Character Sheet giúp đồng nhất tên.",
+            use_container_width=True,
+        ):
+            try:
+                all_ch_for_scan = get_paragraphs(chapter["id"])
+                with st.spinner("Đang phân tích tên nhân vật & thuật ngữ..."):
+                    extracted = extract_glossary_with_ai(
+                        all_ch_for_scan,
+                        existing_glossary=glossary_terms,
+                        existing_character_sheet=character_sheet,
+                        **ai_settings.call_kwargs(),
+                    )
+                added = 0
+                for t in extracted["terms"]:
+                    upsert_glossary_term(
+                        series["id"],
+                        t["term_jp"],
+                        t["term_vi"],
+                        category=t["category"],
+                        note=t["note"],
+                    )
+                    added += 1
+                if extracted["character_sheet"]:
+                    update_series_character_sheet(series["id"], extracted["character_sheet"])
+                    _bump_rev("series_sheet", series["id"])
+                    st.session_state.pop(f"series_sheet_input_{series['id']}", None)
+                st.session_state["last_ai_notice"] = (
+                    f"AI đã trích/cập nhật {added} mục Glossary & Character Sheet ({extracted['model']}) · "
+                    f"Tokens: {extracted['input_tokens']:,} in / {extracted['output_tokens']:,} out"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Lỗi khi quét Glossary: {exc}")
 
     with st.container(border=True):
         st.caption(f"Tiêu đề Chương #{chapter['chapter_order']} · Trạng thái: `{chapter['status']}`")
@@ -485,7 +606,7 @@ def _render_translate_page(
             new_ch_vi = st.text_input(
                 "Tiêu đề chương tiếng Việt",
                 value=chapter["title_vi"],
-                key=f"ch_title_vi_{chapter['id']}",
+                key=f"ch_title_vi_{chapter['id']}_r{_get_rev('ch_title', chapter['id'])}",
                 label_visibility="collapsed",
                 placeholder="Nhập tiêu đề chương tiếng Việt...",
             )
@@ -499,6 +620,8 @@ def _render_translate_page(
             )
             if ch_ctrl2.button("💾 Lưu", key=f"save_ch_meta_{chapter['id']}", use_container_width=True):
                 update_chapter(chapter["id"], title_vi=new_ch_vi, status=new_status)
+                if new_ch_vi.strip() != (chapter["title_vi"] or "").strip():
+                    _bump_rev("ch_picker", series["id"])
                 st.toast("Đã lưu tiêu đề & trạng thái chương!", icon="✅")
                 st.rerun()
             if ch_ctrl3.button("✨ AI dịch tên", key=f"ai_ch_title_{chapter['id']}", use_container_width=True):
@@ -513,7 +636,8 @@ def _render_translate_page(
                     translated_ch = res_ch.translations.get("chapter", "")
                     if translated_ch:
                         update_chapter(chapter["id"], title_vi=translated_ch)
-                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
+                        _bump_rev("ch_title", chapter["id"])
+                        _bump_rev("ch_picker", series["id"])
                         st.session_state["last_ai_notice"] = (
                             f"Đã dịch tên chương ({res_ch.model}) · "
                             f"Tokens: {res_ch.input_tokens:,} in / {res_ch.output_tokens:,} out"
@@ -526,24 +650,57 @@ def _render_translate_page(
     done_paras = chapter["translated_count"] or 0
     st.progress((done_paras / total_paras) if total_paras else 0.0, text=f"Tiến độ chương: {done_paras}/{total_paras} đoạn")
 
-    all_matching = get_paragraphs(chapter["id"], only_untranslated=only_untranslated)
+    all_ch_full = get_paragraphs(chapter["id"])
+    unreg_katakana = detect_unregistered_katakana(all_ch_full, glossary_terms, min_count=2)
+    if unreg_katakana:
+        katakana_preview = ", ".join(f"`{term}` ({cnt})" for term, cnt in unreg_katakana[:6])
+        st.caption(
+            f"💡 Tên riêng / Katakana lặp lại chưa có trong Glossary: {katakana_preview} "
+            "— nên dùng **✨ AI quét tên nhân vật & Glossary** ở trên hoặc thêm nhanh bên trái để tránh đổi tên giữa các chương."
+        )
+
+    all_matching = [p for p in all_ch_full if not (p["translated_text"] or "").strip()] if only_untranslated else all_ch_full
     if not all_matching:
         st.success("Không còn đoạn nào chưa dịch trong chương này!" if only_untranslated else "Chương này chưa có nội dung.")
         return
 
     total_pages = max(1, math.ceil(len(all_matching) / page_size))
-    page_key = f"page_ch_{chapter['id']}_{int(only_untranslated)}"
-    current_page = min(max(1, st.session_state.get(page_key, 1)), total_pages)
-    current_page = int(
+    page_key = f"page_ch_{chapter['id']}"
+    pending_page_key = f"_pending_{page_key}"
+    page_bucket = "page_un" if only_untranslated else "page_all"
+    page_mem = nav_mem.setdefault(page_bucket, {})
+    last_filter_map = nav_mem.setdefault("last_filter_by_ch", {})
+
+    pending_page = st.session_state.pop(pending_page_key, None)
+    if pending_page is not None:
+        target_page = min(max(1, int(pending_page)), total_pages)
+        st.session_state[page_key] = target_page
+        page_mem[chapter["id"]] = target_page
+    elif last_filter_map.get(chapter["id"]) != only_untranslated:
+        restored = int(page_mem.get(chapter["id"], 1) or 1)
+        st.session_state[page_key] = min(max(1, restored), total_pages)
+    elif page_key not in st.session_state:
+        restored = int(page_mem.get(chapter["id"], 1) or 1)
+        st.session_state[page_key] = min(max(1, restored), total_pages)
+    else:
+        clamped = min(max(1, int(st.session_state[page_key] or 1)), total_pages)
+        if st.session_state[page_key] != clamped:
+            st.session_state[page_key] = clamped
+
+    last_filter_map[chapter["id"]] = only_untranslated
+
+    st.caption(f"Trang {st.session_state[page_key]}/{total_pages} · tổng {len(all_matching)} đoạn")
+    raw_page = int(
         st.number_input(
-            f"Trang (1 – {total_pages}, tổng {len(all_matching)} đoạn)",
+            "Số trang",
             min_value=1,
-            max_value=total_pages,
-            value=current_page,
             step=1,
+            key=page_key,
+            label_visibility="collapsed",
         )
     )
-    st.session_state[page_key] = current_page
+    current_page = min(max(1, raw_page), total_pages)
+    page_mem[chapter["id"]] = current_page
 
     start_idx = (current_page - 1) * page_size
     page_paras = all_matching[start_idx : start_idx + page_size]
@@ -552,7 +709,39 @@ def _render_translate_page(
     if last_ai_notice:
         st.info(last_ai_notice)
 
-    if st.button("✨ AI dịch nháp trang này", help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh"):
+    last_ai_error = st.session_state.pop("last_ai_error", None)
+    if last_ai_error:
+        st.error(last_ai_error)
+
+    act_ai, act_quote = st.columns([1.4, 1])
+    ai_clicked = act_ai.button(
+        "✨ AI dịch nháp trang này",
+        help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
+        use_container_width=True,
+    )
+    if act_quote.button(
+        "🪄 Đồng bộ dấu ngoặc chương này",
+        help="Chuẩn hóa toàn bộ đoạn đã dịch trong chương về đúng kiểu ngoặc thoại đã chọn (0 token AI).",
+        use_container_width=True,
+    ):
+        quote_updates: list[tuple[int, str, str | None]] = []
+        for row in all_ch_full:
+            vi_cur = (row["translated_text"] or "").strip()
+            if not vi_cur:
+                continue
+            vi_norm = normalize_dialogue_quotes(vi_cur, row["raw_text"], quote_style=ai_settings.quote_style)
+            if vi_norm != vi_cur:
+                pid = int(row["id"])
+                quote_updates.append((pid, vi_norm, None))
+                _bump_rev("vi", pid)
+        if quote_updates:
+            save_paragraphs_batch(quote_updates)
+        st.session_state["last_ai_notice"] = (
+            f"Đã chuẩn hóa đồng bộ dấu ngoặc thoại cho {len(quote_updates)} đoạn trong chương (0 token)."
+        )
+        st.rerun()
+
+    if ai_clicked:
         targets = [p for p in page_paras if not (p["translated_text"] or "").strip()] if ai_settings.only_empty else page_paras
         need_chapter_title = (
             bool((chapter["title_jp"] or "").strip())
@@ -597,14 +786,14 @@ def _render_translate_page(
                 if local_resolved:
                     save_paragraphs_batch([(pid, text, None) for pid, text in local_resolved.items()])
                     for pid in local_resolved:
-                        st.session_state.pop(f"vi_{pid}", None)
+                        _bump_rev("vi", pid)
                         saved_ids.add(pid)
                     progress.progress(
                         min(1.0, len(saved_ids) / max(1, total_goal)),
                         text=f"Đã xử lý cục bộ {len(saved_ids)} đoạn (0 token)...",
                     )
 
-                max_chars, max_items = recommended_batch_limits(ai_settings.provider)
+                max_chars, max_items = recommended_batch_limits(ai_settings.provider, ai_settings.model)
                 batches = split_adaptive_batches(ai_targets, max_chars=max_chars, max_items=max_items)
                 if need_chapter_title and not batches:
                     batches = [[]]
@@ -628,7 +817,7 @@ def _render_translate_page(
 
                     def on_para_done(pid: int, text: str, b_idx: int = idx, b_tot: int = len(batches)) -> None:
                         save_paragraphs_batch([(pid, text, None)])
-                        st.session_state.pop(f"vi_{pid}", None)
+                        _bump_rev("vi", pid)
                         saved_ids.add(pid)
                         order = para_order_by_id.get(pid, pid)
                         streamed_lines.append(f"**Đoạn #{order}:** {text}")
@@ -638,12 +827,13 @@ def _render_translate_page(
                     def on_title_done(title_vi: str) -> None:
                         nonlocal translated_title_done
                         update_chapter(chapter["id"], title_vi=title_vi)
-                        st.session_state.pop(f"ch_title_vi_{chapter['id']}", None)
+                        _bump_rev("ch_title", chapter["id"])
+                        _bump_rev("ch_picker", series["id"])
                         translated_title_done = True
                         if heading_dup_ids:
                             save_paragraphs_batch([(pid, title_vi, None) for pid in heading_dup_ids])
                             for pid in heading_dup_ids:
-                                st.session_state.pop(f"vi_{pid}", None)
+                                _bump_rev("vi", pid)
                                 saved_ids.add(pid)
                         streamed_lines.append(f"**Tiêu đề chương:** {title_vi}")
                         live_box.markdown("\n\n".join(streamed_lines[-8:]))
@@ -654,6 +844,8 @@ def _render_translate_page(
                         context_paragraphs=running_context,
                         chapter_title_jp=chapter["title_jp"] if (need_chapter_title and idx == 1) else None,
                         character_sheet=character_sheet,
+                        quote_style=ai_settings.quote_style,
+                        term_mode=ai_settings.term_mode,
                         stream=True,
                         on_paragraph=on_para_done,
                         on_chapter_title=on_title_done,
@@ -686,7 +878,8 @@ def _render_translate_page(
                 )
                 st.rerun()
             except Exception as exc:
-                st.error(f"Lỗi khi gọi AI: {exc}")
+                st.session_state["last_ai_error"] = f"Lỗi khi gọi AI: {exc}"
+                st.rerun()
 
     with st.form(f"translate_form_{chapter['id']}_{current_page}"):
         save_top = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary")
@@ -710,17 +903,26 @@ def _render_translate_page(
                     label=f"Dịch đoạn {p['para_order']}",
                     value=p["translated_text"],
                     height=height,
-                    key=f"vi_{p['id']}",
+                    key=f"vi_{p['id']}_r{_get_rev('vi', p['id'])}",
                     label_visibility="collapsed",
                     placeholder="Nhập bản dịch tiếng Việt...",
                 )
+                issues = audit_translation_issues(
+                    p["raw_text"],
+                    p["translated_text"],
+                    glossary_terms,
+                    quote_style=ai_settings.quote_style,
+                    character_sheet=character_sheet,
+                )
+                if issues:
+                    st.caption("⚠️ " + " · ".join(issues))
             st.divider()
 
         save_bottom = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary", key="save_bottom_btn")
 
     if save_top or save_bottom:
         updates = [
-            (p["id"], st.session_state.get(f"vi_{p['id']}", ""), None)
+            (p["id"], st.session_state.get(f"vi_{p['id']}_r{_get_rev('vi', p['id'])}", ""), None)
             for p in page_paras
         ]
         save_paragraphs_batch(updates)
@@ -729,10 +931,10 @@ def _render_translate_page(
 
     nav_prev, _, nav_next = st.columns([1, 3, 1])
     if nav_prev.button("⬅️ Trang trước", disabled=current_page <= 1, use_container_width=True):
-        st.session_state[page_key] = current_page - 1
+        st.session_state[pending_page_key] = current_page - 1
         st.rerun()
     if nav_next.button("Trang sau ➡️", disabled=current_page >= total_pages, use_container_width=True):
-        st.session_state[page_key] = current_page + 1
+        st.session_state[pending_page_key] = current_page + 1
         st.rerun()
 
 
