@@ -11,7 +11,15 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 from core.ai_helper import TranslationResult
-from core.database import create_chapter, create_series, init_db, insert_paragraphs, upsert_glossary_term
+from core.database import (
+    create_chapter,
+    create_series,
+    get_paragraphs,
+    init_db,
+    insert_paragraphs,
+    series_images_dir,
+    upsert_glossary_term,
+)
 
 
 class AppSmokeTests(unittest.TestCase):
@@ -20,7 +28,15 @@ class AppSmokeTests(unittest.TestCase):
         self.db_path = Path(self._tmp.name) / "smoke.db"
         init_db(self.db_path)
 
-        self.sid = create_series("テスト", "Tiểu thuyết Smoke Test", "Tác giả", db_path=self.db_path)
+        self.sid = create_series(
+            "テスト",
+            "Tiểu thuyết Smoke Test",
+            "Tác giả",
+            illustrator="Họa sĩ Y",
+            release_date="30.01.2026",
+            shelf_date="05.02.2026",
+            db_path=self.db_path,
+        )
         self.cid1 = create_chapter(self.sid, 1, "第一章", "Chương 1", db_path=self.db_path)
         insert_paragraphs(self.cid1, ["葵は走った。", "空は青い。"], db_path=self.db_path)
         self.cid2 = create_chapter(self.sid, 2, "第二章", "Chương 2", db_path=self.db_path)
@@ -35,6 +51,14 @@ class AppSmokeTests(unittest.TestCase):
         with patch.dict(os.environ, {"LN_TRANSLATOR_DB": str(self.db_path)}):
             at = AppTest.from_file(str(app_file)).run()
             self.assertFalse(at.exception, f"Library page raised: {at.exception}")
+            rendered_md = "\n".join(m.value for m in at.markdown)
+            self.assertIn("Tác giả", rendered_md)
+            self.assertIn("Minh họa", rendered_md)
+            self.assertIn("Họa sĩ Y", rendered_md)
+            self.assertIn("Phát hành", rendered_md)
+            self.assertIn("30.01.2026", rendered_md)
+            self.assertIn("Lên kệ", rendered_md)
+            self.assertIn("05.02.2026", rendered_md)
 
             # Switch AI provider in sidebar to OpenAI and ensure UI updates cleanly
             at.sidebar.selectbox(key="ai_provider").set_value("openai").run()
@@ -123,6 +147,56 @@ class AppSmokeTests(unittest.TestCase):
             at = at.sidebar.radio[0].set_value("✍️ Dịch Song Ngữ").run()
             self.assertEqual(at.sidebar.selectbox(key=ch_key).value, self.cid2)
             self.assertEqual(at.number_input(key=page_key).value, 2)
+
+    def test_image_paragraph_renders_image_note_and_ai_caption_flow(self) -> None:
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="PNG")
+        tiny_png = buf.getvalue()
+
+        sid_img = create_series("画像小説", "Truyện có ảnh minh họa", "Tác giả", db_path=self.db_path)
+        cid_img = create_chapter(sid_img, 1, "第一章", "Chương 1", db_path=self.db_path)
+        insert_paragraphs(cid_img, ["本文テスト。", "[IMAGE: illust01.png]"], db_path=self.db_path)
+        img_dir = series_images_dir(sid_img, db_path=self.db_path)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "illust01.png").write_bytes(tiny_png)
+
+        img_pid = get_paragraphs(cid_img, db_path=self.db_path)[1]["id"]
+        app_file = Path(__file__).resolve().parent.parent / "app_local.py"
+
+        with patch.dict(os.environ, {"LN_TRANSLATOR_DB": str(self.db_path)}):
+            at = AppTest.from_file(str(app_file)).run(timeout=10)
+            at = at.sidebar.selectbox(key="selected_series_id").set_value(sid_img).run(timeout=10)
+            at = at.sidebar.radio[0].set_value("✍️ Dịch Song Ngữ").run(timeout=10)
+            self.assertFalse(at.exception, f"Translate page with image raised: {at.exception}")
+
+            note_key = f"img_note_{img_pid}_r0"
+            self.assertEqual(at.text_area(key=note_key).value, "")
+
+            # Click per-image Vision OCR button
+            with patch(
+                "core.ai_helper.translate_image_text",
+                return_value={
+                    "has_text": True,
+                    "extracted_jp": "青葉駅",
+                    "caption_vi": "Biển nhà ga: Ga Aoba",
+                    "input_tokens": 120,
+                    "output_tokens": 20,
+                    "model": "gemini-3.8-flash",
+                    "provider": "gemini",
+                },
+            ):
+                img_btn = [b for b in at.button if "AI đọc & dịch chữ ảnh" in b.label][0]
+                at = img_btn.click().run(timeout=10)
+
+            self.assertFalse(at.exception, f"Image OCR click raised: {at.exception}")
+            self.assertEqual(at.text_area(key=f"img_note_{img_pid}_r1").value, "Biển nhà ga: Ga Aoba")
+            saved_row = [p for p in get_paragraphs(cid_img, db_path=self.db_path) if p["id"] == img_pid][0]
+            self.assertEqual(saved_row["raw_text"], "[IMAGE: illust01.png]")
+            self.assertEqual(saved_row["translated_text"], "[IMAGE: illust01.png]")
+            self.assertEqual(saved_row["note"], "Biển nhà ga: Ga Aoba")
 
 
 if __name__ == "__main__":

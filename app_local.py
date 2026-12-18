@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import math
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from core.ai_helper import (
     prefilter_paragraphs,
     recommended_batch_limits,
     split_adaptive_batches,
+    translate_image_text,
     translate_paragraphs_batch,
     translate_titles_batch,
 )
@@ -36,21 +38,26 @@ from core.database import (
     create_series,
     delete_glossary_term,
     delete_series,
+    extract_image_filename,
     get_paragraphs,
     init_db,
     list_chapters,
     list_glossary,
     list_series,
     lookup_translation_memory,
+    resolve_series_image_path,
+    save_paragraph_translation,
     save_paragraphs_batch,
+    series_images_dir,
     update_chapter,
     update_chapters_titles,
     update_series,
     update_series_character_sheet,
+    update_series_source_epub,
     upsert_glossary_term,
 )
 from core.epub_exporter import export_series_to_epub
-from core.epub_parser import import_epub_to_db
+from core.epub_parser import extract_epub_images, import_epub_to_db, resplit_series_from_epub
 from core.glossary import find_terms_in_text, highlight_terms_html
 
 DEFAULT_UI_PROVIDER = "ollama"
@@ -75,6 +82,29 @@ _CUSTOM_CSS = """
     padding: 0.05rem 0.2rem;
     border-radius: 3px;
     font-weight: 600;
+}
+.book-meta-list {
+    margin: 0.45rem 0 0.75rem 0;
+    border-top: 1px solid rgba(128, 128, 128, 0.22);
+}
+.book-meta-row {
+    display: flex;
+    align-items: baseline;
+    gap: 1.25rem;
+    padding: 0.42rem 0;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+    font-size: 0.94rem;
+}
+.book-meta-label {
+    min-width: 115px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #b45309;
+}
+.book-meta-value {
+    font-weight: 500;
 }
 </style>
 """
@@ -149,6 +179,7 @@ class AISettings:
     only_empty: bool
     quote_style: str = DEFAULT_QUOTE_STYLE
     term_mode: str = DEFAULT_TERM_MODE
+    vision_model: str = ""
 
     def call_kwargs(self) -> dict[str, Any]:
         return {
@@ -232,7 +263,13 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
     with st.expander("➕ Nhập file EPUB tiếng Nhật mới", expanded=not series_list):
         with st.form("import_epub_form", clear_on_submit=True):
             uploaded = st.file_uploader("Chọn file .epub gốc", type=["epub"])
-            custom_title_vi = st.text_input("Tên tiếng Việt (tùy chọn, có thể bổ sung sau)")
+            custom_title_vi = st.text_input("Tên sách tiếng Việt (tùy chọn, có thể bổ sung sau)")
+            m1, m2 = st.columns(2)
+            import_author = m1.text_input("Tác giả (để trống nếu lấy từ EPUB)")
+            import_illustrator = m2.text_input("Minh họa (để trống nếu lấy từ EPUB)")
+            m3, m4 = st.columns(2)
+            import_release = m3.text_input("Ngày phát hành (vd: 30.01.2026)")
+            import_shelf = m4.text_input("Ngày lên kệ (để trống lấy ngày hôm nay)", placeholder="vd: 05.02.2026")
             submitted = st.form_submit_button("Phân tích & Nhập vào thư viện", type="primary")
 
         if submitted:
@@ -243,7 +280,14 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                 dest = RAW_EPUB_DIR / Path(uploaded.name).name
                 dest.write_bytes(uploaded.getvalue())
                 with st.spinner("Đang đọc EPUB và tách chương..."):
-                    summary = import_epub_to_db(dest, title_vi=custom_title_vi)
+                    summary = import_epub_to_db(
+                        dest,
+                        title_vi=custom_title_vi,
+                        author=import_author,
+                        illustrator=import_illustrator,
+                        release_date=import_release,
+                        shelf_date=import_shelf,
+                    )
                 st.session_state["pending_series_id"] = summary["series_id"]
                 st.success(
                     f"Đã nhập **{summary['title_jp']}** "
@@ -255,13 +299,25 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
         with st.form("manual_series_form", clear_on_submit=True):
             c1, c2 = st.columns(2)
             t_jp = c1.text_input("Tên gốc tiếng Nhật *")
-            t_vi = c2.text_input("Tên tiếng Việt")
-            author = st.text_input("Tác giả")
+            t_vi = c2.text_input("Tên sách tiếng Việt")
+            c3, c4 = st.columns(2)
+            author = c3.text_input("Tác giả")
+            illustrator = c4.text_input("Minh họa")
+            c5, c6 = st.columns(2)
+            release_date = c5.text_input("Ngày phát hành (vd: 30.01.2026)")
+            shelf_date = c6.text_input("Ngày lên kệ (để trống lấy ngày hôm nay)", placeholder="vd: 05.02.2026")
             if st.form_submit_button("Tạo bộ truyện"):
                 if not t_jp.strip():
                     st.warning("Tên gốc tiếng Nhật không được để trống.")
                 else:
-                    sid = create_series(t_jp, t_vi, author)
+                    sid = create_series(
+                        t_jp,
+                        t_vi,
+                        author,
+                        illustrator=illustrator,
+                        release_date=release_date,
+                        shelf_date=shelf_date,
+                    )
                     st.session_state["pending_series_id"] = sid
                     st.success("Đã tạo bộ truyện mới.")
                     st.rerun()
@@ -276,15 +332,26 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
         done = s["translated_count"] or 0
         pct = (done / total) if total else 0.0
         display_name = s["title_vi"] or s["title_jp"]
+        meta_rows = [
+            ("Tác giả", (s.get("author") or "").strip() or "Chưa rõ"),
+            ("Minh họa", (s.get("illustrator") or "").strip() or "Chưa rõ"),
+            ("Phát hành", (s.get("release_date") or "").strip() or "Chưa rõ"),
+            ("Lên kệ", (s.get("shelf_date") or "").strip() or "Chưa rõ"),
+        ]
 
         with st.container(border=True):
             top_left, top_right = st.columns([4, 1])
             with top_left:
                 st.markdown(f"### {display_name}")
                 if s["title_vi"] and s["title_jp"]:
-                    st.caption(f"Tên gốc: {s['title_jp']} · Tác giả: {s['author'] or 'Chưa rõ'}")
-                else:
-                    st.caption(f"Tác giả: {s['author'] or 'Chưa rõ'}")
+                    st.caption(f"Tên gốc: {s['title_jp']}")
+                rows_html = "".join(
+                    f'<div class="book-meta-row"><span class="book-meta-label">{html.escape(label)}</span>'
+                    f'<span class="book-meta-value">{html.escape(value)}</span></div>'
+                    for label, value in meta_rows
+                )
+                meta_html = f'<div class="book-meta-list">{rows_html}</div>'
+                st.markdown(meta_html, unsafe_allow_html=True)
                 st.progress(pct, text=f"{s['chapter_count']} chương · Đã dịch {done}/{total} đoạn ({pct:.0%})")
 
             with top_right:
@@ -311,10 +378,29 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
 
             with st.expander("Sửa thông tin bộ truyện & Hồ sơ nhân vật"):
                 with st.form(f"edit_series_{s['id']}"):
-                    e1, e2, e3 = st.columns(3)
+                    e1, e2 = st.columns(2)
                     new_jp = e1.text_input("Tên gốc JP", value=s["title_jp"], key=f"series_jp_input_{s['id']}")
                     new_vi = e2.text_input("Tên tiếng Việt", value=s["title_vi"], key=f"series_vi_input_{s['id']}")
+                    e3, e4 = st.columns(2)
                     new_author = e3.text_input("Tác giả", value=s["author"], key=f"series_author_input_{s['id']}")
+                    new_illustrator = e4.text_input(
+                        "Minh họa",
+                        value=s.get("illustrator", ""),
+                        key=f"series_illustrator_input_{s['id']}",
+                    )
+                    e5, e6 = st.columns(2)
+                    new_release = e5.text_input(
+                        "Ngày phát hành",
+                        value=s.get("release_date", ""),
+                        key=f"series_release_input_{s['id']}",
+                        placeholder="vd: 30.01.2026",
+                    )
+                    new_shelf = e6.text_input(
+                        "Ngày lên kệ",
+                        value=s.get("shelf_date", ""),
+                        key=f"series_shelf_input_{s['id']}",
+                        placeholder="vd: 05.02.2026",
+                    )
                     new_sheet = st.text_area(
                         "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — gửi kèm AI)",
                         value=s.get("character_sheet", ""),
@@ -324,10 +410,40 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                     )
                     if st.form_submit_button("Cập nhật"):
                         if new_jp.strip():
-                            update_series(s["id"], new_jp, new_vi, new_author, character_sheet=new_sheet)
+                            update_series(
+                                s["id"],
+                                new_jp,
+                                new_vi,
+                                new_author,
+                                character_sheet=new_sheet,
+                                illustrator=new_illustrator,
+                                release_date=new_release,
+                                shelf_date=new_shelf,
+                            )
                             st.session_state.pop(f"tr_series_sheet_{s['id']}", None)
+                            _bump_rev("series_sheet", s["id"])
                             st.success("Đã cập nhật thông tin.")
                             st.rerun()
+
+                src_epub = (s.get("source_epub_path") or "").strip()
+                if src_epub and Path(src_epub).is_file():
+                    if st.button(
+                        "🔄 Phân chia lại chương từ EPUB gốc",
+                        key=f"resplit_series_{s['id']}",
+                        help="Áp dụng thuật toán tách chương Light Novel mới mà vẫn giữ nguyên tên truyện, metadata, Glossary và các đoạn đã dịch.",
+                    ):
+                        try:
+                            with st.spinner("Đang đọc lại cấu trúc chương từ EPUB gốc..."):
+                                res_split = resplit_series_from_epub(s["id"])
+                            _nav_mem()["chapter_by_series"].pop(s["id"], None)
+                            _bump_rev("ch_picker", s["id"])
+                            st.session_state["last_title_notice"] = (
+                                f"Đã phân chia lại thành {res_split['chapters_count']} chương "
+                                f"({res_split['paragraphs_count']:,} đoạn; giữ nguyên tên truyện & {res_split['restored_count']} đoạn đã dịch)."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Không thể phân chia lại chương: {exc}")
 
 
 def _render_sidebar_ai_settings() -> AISettings:
@@ -387,6 +503,15 @@ def _render_sidebar_ai_settings() -> AISettings:
         model_name = st.text_input("Model", key="ai_model_name")
         st.caption("Gợi ý: " + ", ".join(f"`{m}`" for m in spec.suggested_models))
 
+        vision_model = ""
+        if spec.id == "ollama":
+            vision_model = st.text_input(
+                "Model đọc ảnh (Vision — để trống sẽ tự chọn trên Ollama)",
+                key="ollama_vision_model",
+                placeholder="Tự động (vd: qwen2.5vl:7b, translategemma:4b)",
+                help="Dùng riêng khi bấm AI đọc chữ ảnh nếu model dịch chính không hỗ trợ Vision.",
+            )
+
         thinking_level = DEFAULT_THINKING_LEVEL
         if spec.id == "gemini":
             if st.session_state.get("ai_thinking_level") not in THINKING_LEVELS:
@@ -421,6 +546,7 @@ def _render_sidebar_ai_settings() -> AISettings:
         only_empty=only_empty,
         quote_style=quote_style,
         term_mode=term_mode,
+        vision_model=vision_model.strip(),
     )
 
 
@@ -441,6 +567,54 @@ def _render_sidebar_quick_glossary(series_id: int) -> None:
                 st.rerun()
 
 
+def _ensure_series_images_extracted(series: dict[str, Any]) -> None:
+    """Lazily extract original EPUB illustrations when a linked source `.epub` exists on disk."""
+    sid = int(series["id"])
+    img_dir = series_images_dir(sid)
+    if img_dir.is_dir() and any(img_dir.iterdir()):
+        return
+    src_str = (series.get("source_epub_path") or "").strip()
+    if src_str and Path(src_str).is_file():
+        extract_epub_images(src_str, img_dir)
+
+
+def _translate_one_image_paragraph(
+    para: dict[str, Any],
+    img_path: Path,
+    all_ch_full: list[dict[str, Any]],
+    glossary_terms: list[dict[str, Any]],
+    character_sheet: str,
+    ai_settings: AISettings,
+) -> dict[str, Any]:
+    """Run Vision OCR + translation on one `[IMAGE: ...]` paragraph and save `note` cleanly."""
+    para_order = int(para["para_order"])
+    surrounding = [
+        row
+        for row in all_ch_full
+        if abs(int(row["para_order"]) - para_order) <= 4
+        and not extract_image_filename(str(row["raw_text"]))
+        and (row["translated_text"] or "").strip()
+    ]
+    img_kwargs = ai_settings.call_kwargs()
+    if ai_settings.vision_model:
+        img_kwargs["model"] = ai_settings.vision_model
+    result = translate_image_text(
+        img_path,
+        filename=img_path.name,
+        glossary_terms=glossary_terms,
+        surrounding_context=surrounding,
+        character_sheet=character_sheet,
+        quote_style=ai_settings.quote_style,
+        term_mode=ai_settings.term_mode,
+        **img_kwargs,
+    )
+    if result["has_text"]:
+        save_paragraph_translation(int(para["id"]), str(para["raw_text"]), note=result["caption_vi"])
+        _bump_rev("img_note", int(para["id"]))
+        _bump_rev("vi", int(para["id"]))
+    return result
+
+
 def _render_translate_page(
     series: dict[str, Any] | None,
     ai_settings: AISettings,
@@ -448,6 +622,8 @@ def _render_translate_page(
     if series is None:
         st.info("Chưa có bộ truyện nào. Hãy qua mục **Thư viện & Nhập EPUB** để thêm sách.")
         return
+
+    _ensure_series_images_extracted(series)
 
     chapters = list_chapters(series["id"])
     if not chapters:
@@ -713,12 +889,103 @@ def _render_translate_page(
     if last_ai_error:
         st.error(last_ai_error)
 
-    act_ai, act_quote = st.columns([1.4, 1])
-    ai_clicked = act_ai.button(
-        "✨ AI dịch nháp trang này",
-        help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
-        use_container_width=True,
-    )
+    page_img_items: list[tuple[dict[str, Any], str, Path | None]] = []
+    for row in page_paras:
+        fname = extract_image_filename(str(row["raw_text"]))
+        if fname:
+            page_img_items.append((row, fname, resolve_series_image_path(series["id"], fname)))
+
+    missing_img_items = [(r, fn) for r, fn, p_path in page_img_items if p_path is None]
+    if missing_img_items:
+        with st.expander("📎 Thiếu file ảnh minh họa gốc (nếu truyện được nhập trước bản cập nhật) — tải ảnh hoặc EPUB gốc"):
+            up_epub = st.file_uploader("Tải lại file `.epub` gốc để tự trích toàn bộ ảnh", type=["epub"], key=f"relink_epub_{series['id']}")
+            if up_epub is not None and st.button("Trích ảnh từ EPUB", key=f"do_relink_epub_{series['id']}"):
+                RAW_EPUB_DIR.mkdir(parents=True, exist_ok=True)
+                dest = RAW_EPUB_DIR / Path(up_epub.name).name
+                dest.write_bytes(up_epub.getvalue())
+                extracted = extract_epub_images(dest, series_images_dir(series["id"]))
+                update_series_source_epub(series["id"], str(dest))
+                st.session_state["last_ai_notice"] = f"Đã trích xuất {len(extracted)} ảnh minh họa từ `{dest.name}`."
+                st.rerun()
+            up_imgs = st.file_uploader(
+                "Hoặc tải trực tiếp ảnh minh họa lẻ (.jpg / .png / .webp)",
+                type=["jpg", "jpeg", "png", "webp", "gif"],
+                accept_multiple_files=True,
+                key=f"up_missing_imgs_{chapter['id']}_{current_page}",
+            )
+            if up_imgs and st.button("Lưu ảnh đã chọn", key=f"save_missing_imgs_{chapter['id']}_{current_page}"):
+                target_dir = series_images_dir(series["id"])
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for f in up_imgs:
+                    (target_dir / Path(f.name).name).write_bytes(f.getvalue())
+                st.session_state["last_ai_notice"] = f"Đã lưu {len(up_imgs)} ảnh vào thư mục minh họa."
+                st.rerun()
+
+    ready_img_items = [(r, p_path) for r, _, p_path in page_img_items if p_path is not None]
+    scan_imgs_clicked = False
+    if ready_img_items:
+        act_ai, act_img, act_quote = st.columns([1.25, 1.15, 1.1])
+        ai_clicked = act_ai.button(
+            "✨ AI dịch nháp trang này",
+            help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
+            use_container_width=True,
+        )
+        scan_imgs_clicked = act_img.button(
+            f"🖼️ AI đọc chữ {len(ready_img_items)} ảnh trang này",
+            help="Dùng AI Vision đọc chữ tiếng Nhật trên các ảnh minh họa của trang và lưu thành chú thích riêng (không đè lên ảnh).",
+            use_container_width=True,
+        )
+    else:
+        act_ai, act_quote = st.columns([1.4, 1])
+        ai_clicked = act_ai.button(
+            "✨ AI dịch nháp trang này",
+            help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
+            use_container_width=True,
+        )
+
+    if scan_imgs_clicked:
+        targets_img = [
+            (r, p_path)
+            for r, p_path in ready_img_items
+            if not ai_settings.only_empty or not (r.get("note") or "").strip()
+        ]
+        if not targets_img:
+            st.info("Các ảnh có file gốc trên trang này đều đã có chú thích (hoặc bỏ tick chỉ dịch trống để đọc lại).")
+        else:
+            try:
+                img_found = 0
+                img_in = 0
+                img_out = 0
+                img_model = ai_settings.vision_model or ai_settings.model
+                last_res_img: dict[str, Any] = {}
+                with st.spinner(f"Đang dùng {img_model} đọc chữ trên {len(targets_img)} ảnh..."):
+                    for row, img_path in targets_img:
+                        last_res_img = _translate_one_image_paragraph(
+                            row,
+                            img_path,
+                            all_ch_full,
+                            glossary_terms,
+                            character_sheet,
+                            ai_settings,
+                        )
+                        img_in += last_res_img["input_tokens"]
+                        img_out += last_res_img["output_tokens"]
+                        img_model = last_res_img["model"]
+                        if last_res_img["has_text"]:
+                            img_found += 1
+                fallback_note = (
+                    f" (tự động dùng Vision thay `{last_res_img['fallback_from_model']}`)"
+                    if last_res_img.get("fallback_from_model")
+                    else ""
+                )
+                st.session_state["last_ai_notice"] = (
+                    f"Đã kiểm tra {len(targets_img)} ảnh ({img_found} ảnh có chữ Nhật đã lưu vào chú thích) · "
+                    f"Model: {img_model}{fallback_note} · Tokens: {img_in:,} in / {img_out:,} out"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.session_state["last_ai_error"] = f"Lỗi khi đọc chữ ảnh: {exc}"
+                st.rerun()
     if act_quote.button(
         "🪄 Đồng bộ dấu ngoặc chương này",
         help="Chuẩn hóa toàn bộ đoạn đã dịch trong chương về đúng kiểu ngoặc thoại đã chọn (0 token AI).",
@@ -881,11 +1148,44 @@ def _render_translate_page(
                 st.session_state["last_ai_error"] = f"Lỗi khi gọi AI: {exc}"
                 st.rerun()
 
+    single_img_request: tuple[dict[str, Any], Path] | None = None
     with st.form(f"translate_form_{chapter['id']}_{current_page}"):
         save_top = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary")
 
         for p in page_paras:
             col_jp, col_vi = st.columns(2, gap="medium")
+            img_filename = extract_image_filename(str(p["raw_text"]))
+            if img_filename:
+                img_path = resolve_series_image_path(series["id"], img_filename)
+                with col_jp:
+                    st.caption(f"Đoạn #{p['para_order']} · 🖼️ Hình minh họa: `{img_filename}`")
+                    if img_path is not None:
+                        try:
+                            st.image(str(img_path), width="stretch")
+                        except Exception:
+                            st.info(f"[IMAGE: {img_filename}] — Không hiển thị xem trước được định dạng ảnh này.")
+                    else:
+                        st.info(f"[IMAGE: {img_filename}] — Chưa có file ảnh trên máy.")
+                with col_vi:
+                    st.caption("Chú thích chữ trên ảnh (lưu riêng vào ghi chú, KHÔNG đè lên ảnh)")
+                    st.text_area(
+                        label=f"Chú thích ảnh {p['para_order']}",
+                        value=p.get("note", ""),
+                        height=140,
+                        key=f"img_note_{p['id']}_r{_get_rev('img_note', p['id'])}",
+                        label_visibility="collapsed",
+                        placeholder="Nếu ảnh không có chữ Nhật thì để trống; nếu có chữ, nhập chú thích hoặc bấm AI đọc ảnh bên dưới...",
+                    )
+                    if img_path is not None:
+                        if st.form_submit_button(
+                            f"🖼️ AI đọc & dịch chữ ảnh #{p['para_order']}",
+                            key=f"ai_img_btn_{p['id']}",
+                            use_container_width=True,
+                        ):
+                            single_img_request = (p, img_path)
+                st.divider()
+                continue
+
             with col_jp:
                 st.caption(f"Đoạn #{p['para_order']}")
                 highlighted = highlight_terms_html(p["raw_text"], glossary_terms)
@@ -920,11 +1220,48 @@ def _render_translate_page(
 
         save_bottom = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary", key="save_bottom_btn")
 
+    if single_img_request is not None:
+        target_p, target_img = single_img_request
+        try:
+            spin_model = ai_settings.vision_model or ai_settings.model
+            with st.spinner(f"Đang dùng {spin_model} đọc chữ trong ảnh #{target_p['para_order']}..."):
+                res_single = _translate_one_image_paragraph(
+                    target_p,
+                    target_img,
+                    all_ch_full,
+                    glossary_terms,
+                    character_sheet,
+                    ai_settings,
+                )
+            fb_single = (
+                f", tự động dùng Vision thay `{res_single['fallback_from_model']}`"
+                if res_single.get("fallback_from_model")
+                else ""
+            )
+            if res_single["has_text"]:
+                st.session_state["last_ai_notice"] = (
+                    f"Ảnh #{target_p['para_order']} ({res_single['model']}{fb_single}): đã trích chữ gốc `{res_single['extracted_jp']}` "
+                    f"và lưu chú thích tiếng Việt · Tokens: {res_single['input_tokens']:,} in / {res_single['output_tokens']:,} out"
+                )
+            else:
+                st.session_state["last_ai_notice"] = (
+                    f"Ảnh #{target_p['para_order']} ({res_single['model']}{fb_single}) không chứa chữ tiếng Nhật cần dịch."
+                )
+            st.rerun()
+        except Exception as exc:
+            st.session_state["last_ai_error"] = f"Lỗi khi đọc chữ ảnh #{target_p['para_order']}: {exc}"
+            st.rerun()
+
     if save_top or save_bottom:
-        updates = [
-            (p["id"], st.session_state.get(f"vi_{p['id']}_r{_get_rev('vi', p['id'])}", ""), None)
-            for p in page_paras
-        ]
+        updates: list[tuple[int, str, str | None]] = []
+        for p in page_paras:
+            pid = int(p["id"])
+            if extract_image_filename(str(p["raw_text"])):
+                note_val = st.session_state.get(f"img_note_{pid}_r{_get_rev('img_note', pid)}", "")
+                updates.append((pid, str(p["raw_text"]), note_val))
+            else:
+                vi_val = st.session_state.get(f"vi_{pid}_r{_get_rev('vi', pid)}", "")
+                updates.append((pid, vi_val, None))
         save_paragraphs_batch(updates)
         st.toast(f"Đã lưu {len(updates)} đoạn văn!", icon="✅")
         st.rerun()

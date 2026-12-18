@@ -14,7 +14,9 @@ Features:
 from __future__ import annotations
 
 import ast
+import base64
 import json
+import mimetypes
 import os
 import re
 import time
@@ -197,6 +199,17 @@ _SYSTEM_INSTRUCTION_GLOSSARY_EXTRACT = (
     "5. CHỈ trả về duy nhất một JSON object có cấu trúc:\n"
     '{"terms": [{"term_jp": "...", "term_vi": "...", "category": "character|place|skill|term|other", "note": "..."}], '
     '"character_sheet": "- Nhân vật A: xưng tôi/em...\\n- Nhân vật B: ..."}'
+)
+
+_SYSTEM_INSTRUCTION_IMAGE_TRANSLATE = (
+    "Bạn là dịch giả Light Novel Nhật–Việt kiêm biên tập viên đọc chữ trong tranh minh họa (OCR & dịch thuật).\n"
+    "Nhiệm vụ:\n"
+    "1. Quan sát kỹ bức tranh minh họa Light Novel được cung cấp, đọc kỹ cả chữ viết dọc từ trên xuống dưới, phải sang trái (tategaki) lẫn chữ viết ngang.\n"
+    "2. Tìm mọi chữ tiếng Nhật mang nội dung có nghĩa trong ảnh (bảng hiệu, tin nhắn, màn hình, trang sách/thư, lời thoại, chú thích, hiệu ứng nổi bật).\n"
+    "3. Nếu ảnh KHÔNG có chữ tiếng Nhật cần dịch (chỉ có tranh thuần túy hoặc chữ ký/watermark trang trí nhỏ), trả về `has_text: false`, `extracted_jp: \"\"`, `caption_vi: \"\"`.\n"
+    "4. Nếu CÓ chữ, ghi nguyên văn vào `extracted_jp` và dịch 100% sang TIẾNG VIỆT tự nhiên vào `caption_vi` dưới dạng ghi chú tách biệt (ví dụ: `Bảng hiệu: \"...\" · Thoại trong tranh: 「...」`), TUYỆT ĐỐI KHÔNG để sót chữ Hán hay chữ Nhật trong `caption_vi`, giữ đúng tên trong Character Sheet & Glossary.\n"
+    "5. CHỈ trả về duy nhất một JSON object hợp lệ: "
+    '{"has_text": true, "extracted_jp": "...", "caption_vi": "..."}'
 )
 
 
@@ -548,6 +561,100 @@ def list_ollama_models(
         raise RuntimeError(f"Ollama trả về lỗi HTTP {resp.status_code}.")
     data = resp.json()
     return [str(m["name"]) for m in (data.get("models") or []) if m.get("name")]
+
+
+_VISION_NAME_HINTS = (
+    ("qwen3-vl", 0),
+    ("qwen2.5vl", 1),
+    ("qwen2.5-vl", 1),
+    ("qwen2-vl", 2),
+    ("minicpm-v", 3),
+    ("llama3.2-vision", 4),
+    ("mistral-small3", 5),
+    ("gemma3", 6),
+    ("translategemma", 7),
+    ("llava", 8),
+    ("moondream", 9),
+    ("vision", 10),
+    ("-vl", 10),
+)
+
+
+def _ollama_model_capabilities(
+    model_name: str,
+    base_url: str = "http://localhost:11434",
+    *,
+    timeout: float = 3.0,
+    http_post: Callable[..., Any] | None = None,
+) -> list[str] | None:
+    """Query Ollama `/api/show` and return lowercase capability list, or None if unavailable."""
+    root = _ollama_root_url(base_url)
+    post_fn = http_post if http_post is not None else _get_http_session().post
+    try:
+        resp = post_fn(f"{root}/api/show", json={"model": model_name}, timeout=timeout)
+        _force_utf8_encoding(resp)
+        if getattr(resp, "status_code", 500) >= 400:
+            return None
+        data = resp.json() or {}
+    except Exception:
+        return None
+    caps = data.get("capabilities")
+    if isinstance(caps, list):
+        return [str(c).strip().lower() for c in caps]
+    return None
+
+
+def _vision_priority(model_name: str) -> int:
+    low = (model_name or "").strip().lower()
+    for hint, rank in _VISION_NAME_HINTS:
+        if hint in low:
+            return rank
+    return 50
+
+
+def list_ollama_vision_models(
+    base_url: str = "http://localhost:11434",
+    *,
+    timeout: float = 3.0,
+    http_get: Callable[..., Any] | None = None,
+    http_post: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Return installed Ollama models capable of Vision, ranked by OCR quality."""
+    try:
+        models = list_ollama_models(base_url, timeout=timeout, http_get=http_get)
+    except Exception:
+        return []
+    vision_models: list[str] = []
+    for name in models:
+        caps = _ollama_model_capabilities(name, base_url, timeout=timeout, http_post=http_post)
+        if caps is not None:
+            if "vision" in caps:
+                vision_models.append(name)
+        elif any(hint in name.lower() for hint, _ in _VISION_NAME_HINTS):
+            vision_models.append(name)
+    vision_models.sort(key=lambda m: (_vision_priority(m), m.lower()))
+    return vision_models
+
+
+def find_ollama_vision_model(
+    base_url: str = "http://localhost:11434",
+    exclude_model: str = "",
+    *,
+    timeout: float = 3.0,
+    http_get: Callable[..., Any] | None = None,
+    http_post: Callable[..., Any] | None = None,
+) -> str | None:
+    """Pick the best installed Vision-capable Ollama model, excluding `exclude_model`."""
+    ex = (exclude_model or "").strip().lower()
+    for candidate in list_ollama_vision_models(
+        base_url,
+        timeout=timeout,
+        http_get=http_get,
+        http_post=http_post,
+    ):
+        if candidate.strip().lower() != ex:
+            return candidate
+    return None
 
 
 def get_provider_spec(provider: str) -> ProviderSpec:
@@ -957,6 +1064,7 @@ def _call_gemini(
     on_item: Callable[[str, str], None] | None,
     client: Any | None,
     system_instruction: str | None = None,
+    image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str]:
     spec = get_provider_spec("gemini")
     resolved_model = (model or "").strip() or spec.default_model
@@ -976,6 +1084,12 @@ def _call_gemini(
         json_mode=json_mode,
     )
 
+    contents: Any = prompt
+    if image_data is not None:
+        from google.genai import types
+
+        contents = [types.Part.from_bytes(data=image_data[0], mime_type=image_data[1]), prompt]
+
     if stream and not json_mode and hasattr(active_client.models, "generate_content_stream"):
         stream_parser = _TaggedStreamParser(expected_keys, on_item=on_item)
         input_tokens = 0
@@ -985,7 +1099,7 @@ def _call_gemini(
 
         for chunk in active_client.models.generate_content_stream(
             model=resolved_model,
-            contents=prompt,
+            contents=contents,
             config=config,
         ):
             last_chunk = chunk
@@ -1008,7 +1122,7 @@ def _call_gemini(
 
     response = active_client.models.generate_content(
         model=resolved_model,
-        contents=prompt,
+        contents=contents,
         config=config,
     )
     response_text = _extract_gemini_text(response)
@@ -1040,6 +1154,7 @@ def _call_openai_compatible(
     on_item: Callable[[str, str], None] | None,
     http_post: Callable[..., Any] | None = None,
     system_instruction: str | None = None,
+    image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str]:
     spec = get_provider_spec(provider)
     resolved_model = (model or "").strip() or spec.default_model
@@ -1059,12 +1174,19 @@ def _call_openai_compatible(
         if system_instruction is not None
         else (_SYSTEM_INSTRUCTION_JSON if json_mode else _SYSTEM_INSTRUCTION_TAGGED)
     )
+    user_content: Any = prompt
+    if image_data is not None:
+        b64 = base64.b64encode(image_data[0]).decode("ascii")
+        user_content = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:{image_data[1]};base64,{b64}"}},
+        ]
     body: dict[str, Any] = {
         "model": resolved_model,
         "temperature": 0.3,
         "messages": [
             {"role": "system", "content": resolved_sys},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": user_content},
         ],
     }
     if json_mode:
@@ -1213,6 +1335,7 @@ def _call_ollama_native(
     on_item: Callable[[str, str], None] | None,
     http_post: Callable[..., Any] | None = None,
     system_instruction: str | None = None,
+    image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str]:
     """Call Ollama's native `/api/chat` endpoint with explicit `num_ctx` and UTF-8 NDJSON decoding."""
     spec = get_provider_spec("ollama")
@@ -1232,12 +1355,15 @@ def _call_ollama_native(
         if system_instruction is not None
         else (_SYSTEM_INSTRUCTION_JSON if json_mode else _SYSTEM_INSTRUCTION_TAGGED)
     )
+    user_msg: dict[str, Any] = {"role": "user", "content": prompt}
+    if image_data is not None:
+        user_msg["images"] = [base64.b64encode(image_data[0]).decode("ascii")]
     if raw_text_mode:
-        messages = [{"role": "user", "content": prompt}]
+        messages = [user_msg]
     else:
         messages = [
             {"role": "system", "content": resolved_sys},
-            {"role": "user", "content": prompt},
+            user_msg,
         ]
 
     body: dict[str, Any] = {
@@ -1279,6 +1405,13 @@ def _call_ollama_native(
 
     if resp.status_code >= 400:
         detail = (getattr(resp, "text", "") or "").strip()[:400]
+        if image_data is not None and any(
+            w in detail.lower() for w in ("vision", "image", "support", "multimodal", "missing data")
+        ):
+            raise RuntimeError(
+                f"Model Ollama '{resolved_model}' không hỗ trợ đọc ảnh (Vision). "
+                "Hãy chọn Google Gemini / OpenAI ở thanh bên hoặc tải model Vision cho Ollama (vd: `ollama pull translategemma:4b` hay `ollama pull qwen2.5vl:7b`)."
+            )
         raise RuntimeError(f"Lỗi API Ollama (HTTP {resp.status_code}): {detail}")
 
     if use_stream and hasattr(resp, "iter_lines"):
@@ -1389,6 +1522,7 @@ def _call_provider(
     client: Any | None = None,
     http_post: Callable[..., Any] | None = None,
     system_instruction: str | None = None,
+    image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str, str]:
     """Dispatch translation call to the selected provider with one transient retry."""
     spec = get_provider_spec(provider)
@@ -1421,6 +1555,7 @@ def _call_provider(
                     on_item=tracked_on_item if on_item is not None else None,
                     client=client,
                     system_instruction=system_instruction,
+                    image_data=image_data,
                 )
                 return parsed, in_tok, out_tok, used_model, spec.id
 
@@ -1438,6 +1573,7 @@ def _call_provider(
                     on_item=tracked_on_item if on_item is not None else None,
                     http_post=http_post,
                     system_instruction=system_instruction,
+                    image_data=image_data,
                 )
                 return parsed, in_tok, out_tok, used_model, spec.id
 
@@ -1454,6 +1590,7 @@ def _call_provider(
                 on_item=tracked_on_item if on_item is not None else None,
                 http_post=http_post,
                 system_instruction=system_instruction,
+                image_data=image_data,
             )
             return parsed, in_tok, out_tok, used_model, spec.id
         except Exception as exc:
@@ -1930,3 +2067,190 @@ def _format_character_sheet(raw_val: Any) -> str:
             lines.append(f"- {key_s}: {detail}" if detail else f"- {key_s}")
         return "\n".join(lines)
     return str(raw_val).strip()
+
+
+def _infer_image_mime(image_bytes: bytes, hint_name: str = "") -> str:
+    """Infer image MIME type from filename or magic bytes."""
+    if hint_name:
+        guessed, _ = mimetypes.guess_type(hint_name)
+        if guessed and guessed.startswith("image/"):
+            return guessed
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def translate_image_text(
+    image_source: Path | str | bytes,
+    *,
+    mime_type: str = "",
+    filename: str = "",
+    glossary_terms: Sequence[Mapping[str, Any]] = (),
+    surrounding_context: Sequence[Mapping[str, Any]] = (),
+    character_sheet: str = "",
+    quote_style: str | None = None,
+    term_mode: str = DEFAULT_TERM_MODE,
+    provider: str = DEFAULT_PROVIDER,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    vision_fallback: bool = True,
+    client: Any | None = None,
+    http_post: Callable[..., Any] | None = None,
+    http_get: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Read and translate Japanese text embedded inside an illustration into a standalone note."""
+    if isinstance(image_source, (bytes, bytearray)):
+        img_bytes = bytes(image_source)
+        hint_name = filename
+    else:
+        img_path = Path(image_source)
+        if not img_path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy file ảnh minh họa: {img_path}")
+        img_bytes = img_path.read_bytes()
+        hint_name = filename or img_path.name
+
+    if not img_bytes:
+        raise ValueError("File ảnh rỗng, không thể đọc nội dung.")
+
+    resolved_mime = mime_type.strip() or _infer_image_mime(img_bytes, hint_name)
+    sections: list[str] = []
+
+    clean_sheet = _format_character_sheet(character_sheet)
+    if clean_sheet:
+        sections.append(f"### Hồ sơ nhân vật & Quy tắc xưng hô:\n{clean_sheet}")
+
+    if glossary_terms:
+        g_lines = []
+        for g in list(glossary_terms)[:35]:
+            note = str(g.get("note", "")).strip()
+            suffix = f" ({note})" if note else ""
+            g_lines.append(f"- {g['term_jp']} => {g['term_vi']}{suffix}")
+        sections.append("### Glossary của bộ truyện:\n" + "\n".join(g_lines))
+
+    valid_ctx = [
+        (str(c.get("raw_text", "")).strip(), str(c.get("translated_text", "")).strip())
+        for c in surrounding_context
+        if str(c.get("translated_text", "")).strip()
+        and not is_passthru_line(str(c.get("raw_text", "")))
+        and not _has_cjk_leak(str(c.get("translated_text", "")))
+    ][-3:]
+    if valid_ctx:
+        ctx_lines = [f"- JP: {jp}\n  VI: {vi}" for jp, vi in valid_ctx]
+        sections.append("### Ngữ cảnh đoạn văn gần ảnh (tham khảo xưng hô):\n" + "\n".join(ctx_lines))
+
+    style_notes: list[str] = []
+    if quote_style in QUOTE_STYLES:
+        _, open_q, close_q = QUOTE_STYLES[quote_style]
+        style_notes.append(f"- Nếu có lời thoại trong ảnh, dùng ngoặc `{open_q}...{close_q}`.")
+    if term_mode == "keep_with_note":
+        style_notes.append("- Nếu giữ thuật ngữ đặc thù trong ảnh, kèm `(chú thích giải nghĩa)` ngắn gọn.")
+    else:
+        style_notes.append("- Dịch toàn bộ chữ trong ảnh sang tiếng Việt tự nhiên, không chèn chữ Hán hay tiếng Anh vô cớ.")
+    sections.append("### Yêu cầu:\n" + "\n".join(style_notes) + "\nHãy kiểm tra ảnh đính kèm và trả về JSON.")
+
+    base_prompt = "\n\n".join(sections)
+    spec = get_provider_spec(provider)
+    active_model = (model or "").strip() or spec.default_model
+    fallback_from_model = ""
+    can_probe_ollama = spec.id == "ollama" and vision_fallback and (http_post is None or http_get is not None)
+
+    if can_probe_ollama:
+        resolved_ollama_url = resolve_base_url(base_url, provider="ollama")
+        caps = _ollama_model_capabilities(active_model, resolved_ollama_url, http_post=http_post)
+        if caps is not None and "vision" not in caps:
+            alt = find_ollama_vision_model(
+                resolved_ollama_url,
+                exclude_model=active_model,
+                http_get=http_get,
+                http_post=http_post,
+            )
+            if alt:
+                fallback_from_model = active_model
+                active_model = alt
+
+    def _invoke(target_model: str, prompt_text: str) -> tuple[dict[str, str], int, int, str, str]:
+        return _call_provider(
+            prompt_text,
+            (),
+            provider=provider,
+            api_key=api_key,
+            model=target_model,
+            base_url=base_url,
+            thinking_level=thinking_level,
+            json_mode=True,
+            stream=False,
+            client=client,
+            http_post=http_post,
+            system_instruction=_SYSTEM_INSTRUCTION_IMAGE_TRANSLATE,
+            image_data=(img_bytes, resolved_mime),
+        )
+
+    try:
+        parsed, in_tok, out_tok, used_model, used_provider = _invoke(active_model, base_prompt)
+    except RuntimeError as exc:
+        if can_probe_ollama and "không hỗ trợ đọc ảnh" in str(exc):
+            alt = find_ollama_vision_model(
+                resolve_base_url(base_url, provider="ollama"),
+                exclude_model=active_model,
+                http_get=http_get,
+                http_post=http_post,
+            )
+            if alt:
+                fallback_from_model = active_model
+                active_model = alt
+                parsed, in_tok, out_tok, used_model, used_provider = _invoke(active_model, base_prompt)
+            else:
+                raise
+        else:
+            raise
+
+    def _parse_image_payload(raw_payload: str) -> tuple[bool, str, str]:
+        try:
+            obj = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"AI trả về JSON đọc ảnh không hợp lệ: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("AI không trả về JSON object hợp lệ khi đọc chữ trong ảnh.")
+        jp_txt = str(obj.get("extracted_jp", "") or "").strip()
+        vi_txt = str(obj.get("caption_vi", "") or "").strip()
+        return bool(obj.get("has_text")) and bool(vi_txt), jp_txt, vi_txt
+
+    has_text, extracted_jp, caption_vi = _parse_image_payload(parsed.get("_raw", "{}"))
+
+    if has_text and (_has_cjk_leak(caption_vi) or _CJK_KANA_RE.search(caption_vi)):
+        retry_prompt = base_prompt + (
+            f"\n\n### SỬA LỖI BẮT BUỘC:\n"
+            f"`caption_vi` trước đó (`{caption_vi}`) vẫn còn sót chữ Hán/tiếng Nhật. "
+            "Hãy dịch 100% nội dung trong ảnh sang TIẾNG VIỆT thuần túy, TUYỆT ĐỐI KHÔNG để ký tự chữ Hán/Kana nào trong `caption_vi`."
+        )
+        r_parsed, r_in, r_out, _, _ = _invoke(active_model, retry_prompt)
+        in_tok += r_in
+        out_tok += r_out
+        r_has, r_jp, r_vi = _parse_image_payload(r_parsed.get("_raw", "{}"))
+        if r_has and not _CJK_KANA_RE.search(r_vi):
+            has_text, extracted_jp, caption_vi = r_has, (r_jp or extracted_jp), r_vi
+        elif _CJK_KANA_RE.search(r_vi or caption_vi):
+            raise ValueError("Bản dịch chữ trên ảnh vẫn còn lẫn chữ Hán/tiếng Nhật, vui lòng thử lại hoặc dùng model Vision mạnh hơn.")
+
+    if has_text:
+        if quote_style in QUOTE_STYLES:
+            caption_vi = normalize_dialogue_quotes(caption_vi, quote_style=quote_style)
+    else:
+        caption_vi = ""
+
+    return {
+        "has_text": has_text,
+        "extracted_jp": extracted_jp,
+        "caption_vi": caption_vi,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "model": used_model,
+        "provider": used_provider,
+        "fallback_from_model": fallback_from_model,
+    }

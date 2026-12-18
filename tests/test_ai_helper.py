@@ -27,6 +27,7 @@ from core.ai_helper import (
     resolve_api_key,
     resolve_base_url,
     split_adaptive_batches,
+    translate_image_text,
     translate_paragraphs_batch,
     translate_titles_batch,
 )
@@ -705,6 +706,173 @@ class AiHelperTests(unittest.TestCase):
         self.assertEqual(len(extracted["terms"]), 2)
         self.assertEqual(extracted["terms"][1]["term_vi"], "Ruka")
         self.assertIn("Ruka", extracted["character_sheet"])
+
+    def test_translate_image_text_across_providers_and_no_text_case(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        # 1. Gemini Vision (mocked client) returning extracted text + quote normalization
+        gemini_calls: list[dict] = []
+
+        class _VisionModels:
+            def generate_content(self, **kwargs):
+                gemini_calls.append(kwargs)
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "has_text": True,
+                            "extracted_jp": "「おはよう、湊」 / 青葉高校",
+                            "caption_vi": "Bảng hiệu: 'Trường Cao trung Aoba' · Thoại: 'Chào buổi sáng, Minato'",
+                        }
+                    ),
+                    usage_metadata=SimpleNamespace(prompt_token_count=200, candidates_token_count=35),
+                )
+
+        res_gem = translate_image_text(
+            tiny_png,
+            filename="illust01.png",
+            glossary_terms=[{"term_jp": "湊", "term_vi": "Minato", "note": ""}],
+            quote_style="jp",
+            provider="gemini",
+            client=SimpleNamespace(models=_VisionModels()),
+        )
+        self.assertTrue(res_gem["has_text"])
+        self.assertEqual(res_gem["extracted_jp"], "「おはよう、湊」 / 青葉高校")
+        self.assertEqual(
+            res_gem["caption_vi"],
+            "Bảng hiệu: 「Trường Cao trung Aoba」 · Thoại: 「Chào buổi sáng, Minato」",
+        )
+        self.assertIsInstance(gemini_calls[0]["contents"], list)
+        self.assertEqual(len(gemini_calls[0]["contents"]), 2)
+
+        # 2. Ollama Vision: sends `images: [base64]`, handles `has_text=False`, and explains non-vision models
+        ollama_calls: list[dict] = []
+
+        def ollama_no_text_post(url, headers=None, json=None, timeout=None, stream=False):
+            ollama_calls.append(dict(json))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": '{"has_text": false, "extracted_jp": "", "caption_vi": ""}'},
+                    "prompt_eval_count": 90,
+                    "eval_count": 12,
+                },
+            )
+
+        res_ol = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="translategemma:4b",
+            http_post=ollama_no_text_post,
+        )
+        self.assertFalse(res_ol["has_text"])
+        self.assertEqual(res_ol["caption_vi"], "")
+        self.assertEqual(len(ollama_calls[0]["messages"][-1]["images"]), 1)
+
+        with self.assertRaisesRegex(RuntimeError, "không hỗ trợ đọc ảnh"):
+            translate_image_text(
+                tiny_png,
+                provider="ollama",
+                model="qwen2.5:7b",
+                http_post=lambda *_a, **_kw: SimpleNamespace(
+                    status_code=400,
+                    text="this model does not support images / vision",
+                    json=lambda: {},
+                ),
+            )
+
+        # 3. OpenAI Vision: sends multipart `image_url`
+        openai_calls: list[dict] = []
+
+        def openai_post(url, headers=None, json=None, timeout=None, stream=False):
+            openai_calls.append(dict(json))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"has_text": true, "extracted_jp": "注意", "caption_vi": "Biển báo: Chú ý"}'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 14},
+                },
+            )
+
+        res_oa = translate_image_text(
+            tiny_png,
+            filename="sign.png",
+            provider="openai",
+            api_key="sk-test",
+            http_post=openai_post,
+        )
+        self.assertTrue(res_oa["has_text"])
+        self.assertEqual(res_oa["caption_vi"], "Biển báo: Chú ý")
+        content_parts = openai_calls[0]["messages"][-1]["content"]
+        self.assertEqual(content_parts[1]["type"], "image_url")
+        self.assertTrue(content_parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_ollama_vision_auto_fallback_and_single_cjk_retry(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        chat_calls: list[dict] = []
+
+        def fake_get(url, timeout=None):
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "translategemma:4b"}]},
+            )
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            if url.endswith("/api/show"):
+                model_q = (json or {}).get("model")
+                caps = ["completion", "vision"] if model_q == "translategemma:4b" else ["completion"]
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"capabilities": caps})
+
+            chat_calls.append(dict(json or {}))
+            if len(chat_calls) == 1:
+                # First answer leaks a single untranslated kanji inside `caption_vi`.
+                return SimpleNamespace(
+                    status_code=200,
+                    text="",
+                    json=lambda: {
+                        "message": {"content": '{"has_text": true, "extracted_jp": "房", "caption_vi": "Bảng hiệu: \'房\'"}'},
+                        "prompt_eval_count": 50,
+                        "eval_count": 10,
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": '{"has_text": true, "extracted_jp": "房", "caption_vi": "Bảng hiệu: Phòng"}'},
+                    "prompt_eval_count": 60,
+                    "eval_count": 12,
+                },
+            )
+
+        res = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_get=fake_get,
+            http_post=fake_post,
+        )
+        self.assertEqual(res["model"], "translategemma:4b")
+        self.assertEqual(res["fallback_from_model"], "qwen2.5:7b")
+        self.assertEqual(res["caption_vi"], "Bảng hiệu: Phòng")
+        self.assertEqual(len(chat_calls), 2)
+        self.assertEqual(chat_calls[0]["model"], "translategemma:4b")
 
 
 if __name__ == "__main__":
