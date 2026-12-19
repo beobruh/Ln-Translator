@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from core.database import (
@@ -23,6 +25,7 @@ from core.database import (
     save_paragraph_translation,
     update_chapter,
     update_chapters_titles,
+    update_series,
     update_series_character_sheet,
     upsert_glossary_term,
 )
@@ -38,8 +41,35 @@ class DatabaseTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_series_chapter_paragraph_lifecycle(self) -> None:
-        sid = create_series("俺のライトノベル", "Light Novel Của Tôi", "Tác giả A", db_path=self.db_path)
-        self.assertIsNotNone(get_series(sid, db_path=self.db_path))
+        sid = create_series(
+            "俺のライトノベル",
+            "Light Novel Của Tôi",
+            "Tác giả A",
+            illustrator="Họa sĩ B",
+            release_date="30.01.2026",
+            shelf_date="05.02.2026",
+            db_path=self.db_path,
+        )
+        s = get_series(sid, db_path=self.db_path)
+        self.assertIsNotNone(s)
+        self.assertEqual(s["illustrator"], "Họa sĩ B")
+        self.assertEqual(s["release_date"], "30.01.2026")
+        self.assertEqual(s["shelf_date"], "05.02.2026")
+        update_series(
+            sid,
+            "俺のライトノベル",
+            "Light Novel Của Tôi",
+            "Tác giả A2",
+            illustrator="Họa sĩ B2",
+            release_date="05.02.2026",
+            shelf_date="10.02.2026",
+            db_path=self.db_path,
+        )
+        s_upd = get_series(sid, db_path=self.db_path)
+        self.assertEqual(s_upd["author"], "Tác giả A2")
+        self.assertEqual(s_upd["illustrator"], "Họa sĩ B2")
+        self.assertEqual(s_upd["release_date"], "05.02.2026")
+        self.assertEqual(s_upd["shelf_date"], "10.02.2026")
 
         cid = create_chapter(sid, 1, "第一章", "Chương 1", db_path=self.db_path)
         inserted = insert_paragraphs(
@@ -80,6 +110,12 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(tm["第一章"], "Chương 1: Đã đổi tên")
         self.assertEqual(tm["「おはよう」と彼女は言った。"], '"Chào buổi sáng," cô nói.')
 
+        default_sid = create_series("デフォルト", db_path=self.db_path)
+        self.assertEqual(
+            get_series(default_sid, db_path=self.db_path)["shelf_date"],
+            datetime.now().strftime("%d.%m.%Y"),
+        )
+
     def test_glossary_upsert_and_cascade_delete(self) -> None:
         sid = create_series("テスト作品", db_path=self.db_path)
         tid = upsert_glossary_term(sid, "葵", "Aoi", "character", "Nữ chính", db_path=self.db_path)
@@ -98,6 +134,34 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(delete_series(sid, db_path=self.db_path))
         self.assertEqual(list_chapters(sid, db_path=self.db_path), [])
         self.assertEqual(get_paragraphs(cid, db_path=self.db_path), [])
+
+    def test_legacy_series_migration_backfills_shelf_date_from_created_at(self) -> None:
+        legacy_db = Path(self._tmp.name) / "legacy.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.execute(
+            """
+            CREATE TABLE series (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title_jp TEXT NOT NULL,
+                title_vi TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO series (title_jp, title_vi, author, created_at) VALUES (?, ?, ?, ?)",
+            ("旧作", "Sách cũ", "Tác giả cũ", "2026-12-16 01:36:37"),
+        )
+        conn.commit()
+        conn.close()
+
+        init_db(legacy_db)
+        migrated = get_series(1, db_path=legacy_db)
+        self.assertIsNotNone(migrated)
+        self.assertEqual(migrated["illustrator"], "")
+        self.assertEqual(migrated["release_date"], "")
+        self.assertEqual(migrated["shelf_date"], "16.12.2026")
 
 
 if __name__ == "__main__":

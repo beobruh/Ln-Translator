@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -21,7 +22,11 @@ CREATE TABLE IF NOT EXISTS series (
     title_jp        TEXT NOT NULL,
     title_vi        TEXT NOT NULL DEFAULT '',
     author          TEXT NOT NULL DEFAULT '',
+    illustrator     TEXT NOT NULL DEFAULT '',
+    release_date    TEXT NOT NULL DEFAULT '',
+    shelf_date      TEXT NOT NULL DEFAULT '',
     character_sheet TEXT NOT NULL DEFAULT '',
+    source_epub_path TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -74,6 +79,41 @@ def resolve_db_path(db_path: Path | str | None = None) -> Path:
     return Path(env_path) if env_path else DEFAULT_DB_PATH
 
 
+def series_images_dir(series_id: int, db_path: Path | str | None = None) -> Path:
+    """Return directory storing extracted original EPUB illustrations for `series_id`."""
+    return resolve_db_path(db_path).parent / "series_images" / str(int(series_id))
+
+
+def extract_image_filename(raw_text: str) -> str | None:
+    """Return the image filename from an `[IMAGE: filename]` marker, or None."""
+    s = (raw_text or "").strip()
+    if s.startswith("[IMAGE:") and s.endswith("]"):
+        name = Path(s[7:-1].strip()).name
+        return name or None
+    return None
+
+
+def resolve_series_image_path(
+    series_id: int,
+    filename: str,
+    db_path: Path | str | None = None,
+) -> Path | None:
+    """Return existing local image path for `filename` inside `series_images_dir`, or None."""
+    safe_name = Path((filename or "").strip()).name
+    if not safe_name:
+        return None
+    img_dir = series_images_dir(series_id, db_path=db_path)
+    exact = img_dir / safe_name
+    if exact.is_file():
+        return exact
+    if img_dir.is_dir():
+        target_low = safe_name.lower()
+        for candidate in img_dir.iterdir():
+            if candidate.is_file() and candidate.name.lower() == target_low:
+                return candidate
+    return None
+
+
 @contextmanager
 def get_connection(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
     """Yield an open SQLite connection with foreign keys enabled and auto-commit."""
@@ -101,8 +141,25 @@ def init_db(db_path: Path | str | None = None) -> None:
     with get_connection(db_path) as conn:
         conn.executescript(_SCHEMA_SQL)
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(series)").fetchall()}
+        if "illustrator" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN illustrator TEXT NOT NULL DEFAULT ''")
+        if "release_date" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN release_date TEXT NOT NULL DEFAULT ''")
+        if "shelf_date" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN shelf_date TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                UPDATE series
+                SET shelf_date = substr(created_at, 9, 2) || '.' || substr(created_at, 6, 2) || '.' || substr(created_at, 1, 4)
+                WHERE length(created_at) >= 10
+                  AND substr(created_at, 5, 1) = '-'
+                  AND substr(created_at, 8, 1) = '-'
+                """
+            )
         if "character_sheet" not in cols:
             conn.execute("ALTER TABLE series ADD COLUMN character_sheet TEXT NOT NULL DEFAULT ''")
+        if "source_epub_path" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN source_epub_path TEXT NOT NULL DEFAULT ''")
 
 
 # ---------------------------------------------------------------------------
@@ -113,14 +170,34 @@ def create_series(
     title_jp: str,
     title_vi: str = "",
     author: str = "",
+    illustrator: str = "",
+    release_date: str = "",
+    shelf_date: str = "",
     character_sheet: str = "",
+    source_epub_path: str = "",
     db_path: Path | str | None = None,
 ) -> int:
     """Insert a new series and return its generated id."""
+    resolved_shelf = shelf_date.strip() or datetime.now().strftime("%d.%m.%Y")
     with get_connection(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO series (title_jp, title_vi, author, character_sheet) VALUES (?, ?, ?, ?)",
-            (title_jp.strip(), title_vi.strip(), author.strip(), character_sheet.strip()),
+            """
+            INSERT INTO series (
+                title_jp, title_vi, author, illustrator, release_date, shelf_date,
+                character_sheet, source_epub_path
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                title_jp.strip(),
+                title_vi.strip(),
+                author.strip(),
+                illustrator.strip(),
+                release_date.strip(),
+                resolved_shelf,
+                character_sheet.strip(),
+                source_epub_path.strip(),
+            ),
         )
         return int(cur.lastrowid)
 
@@ -160,20 +237,29 @@ def update_series(
     title_vi: str,
     author: str,
     character_sheet: str | None = None,
+    illustrator: str | None = None,
+    release_date: str | None = None,
+    shelf_date: str | None = None,
     db_path: Path | str | None = None,
 ) -> bool:
-    """Update metadata (and optionally character sheet) for an existing series."""
+    """Update metadata (and optionally illustrator, release/shelf date, character sheet) for an existing series."""
+    fields = ["title_jp = ?", "title_vi = ?", "author = ?"]
+    params: list[Any] = [title_jp.strip(), title_vi.strip(), author.strip()]
+    if illustrator is not None:
+        fields.append("illustrator = ?")
+        params.append(illustrator.strip())
+    if release_date is not None:
+        fields.append("release_date = ?")
+        params.append(release_date.strip())
+    if shelf_date is not None:
+        fields.append("shelf_date = ?")
+        params.append(shelf_date.strip())
+    if character_sheet is not None:
+        fields.append("character_sheet = ?")
+        params.append(character_sheet.strip())
+    params.append(series_id)
     with get_connection(db_path) as conn:
-        if character_sheet is None:
-            cur = conn.execute(
-                "UPDATE series SET title_jp = ?, title_vi = ?, author = ? WHERE id = ?",
-                (title_jp.strip(), title_vi.strip(), author.strip(), series_id),
-            )
-        else:
-            cur = conn.execute(
-                "UPDATE series SET title_jp = ?, title_vi = ?, author = ?, character_sheet = ? WHERE id = ?",
-                (title_jp.strip(), title_vi.strip(), author.strip(), character_sheet.strip(), series_id),
-            )
+        cur = conn.execute(f"UPDATE series SET {', '.join(fields)} WHERE id = ?", params)
         return cur.rowcount > 0
 
 
@@ -187,6 +273,20 @@ def update_series_character_sheet(
         cur = conn.execute(
             "UPDATE series SET character_sheet = ? WHERE id = ?",
             (character_sheet.strip(), series_id),
+        )
+        return cur.rowcount > 0
+
+
+def update_series_source_epub(
+    series_id: int,
+    source_epub_path: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Update the linked source `.epub` file path for a series."""
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE series SET source_epub_path = ? WHERE id = ?",
+            (source_epub_path.strip(), series_id),
         )
         return cur.rowcount > 0
 

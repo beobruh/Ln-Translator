@@ -10,9 +10,16 @@ from unittest.mock import patch
 
 from core.ai_helper import (
     PROVIDERS,
+    _has_cjk_leak,
+    _strip_source_echo,
+    audit_translation_issues,
     build_translation_prompt,
+    detect_unregistered_katakana,
+    extract_glossary_with_ai,
+    find_foreign_word_leaks,
     is_passthru_line,
     list_ollama_models,
+    normalize_dialogue_quotes,
     parse_tagged_translations,
     parse_translation_json,
     prefilter_paragraphs,
@@ -20,6 +27,7 @@ from core.ai_helper import (
     resolve_api_key,
     resolve_base_url,
     split_adaptive_batches,
+    translate_image_text,
     translate_paragraphs_batch,
     translate_titles_batch,
 )
@@ -85,6 +93,11 @@ class AiHelperTests(unittest.TestCase):
         tagged = "<<<1>>>\nDòng một.\n<<<2>>>\nDòng hai."
         self.assertEqual(parse_tagged_translations(tagged, ["1", "2"]), {"1": "Dòng một.", "2": "Dòng hai."})
         self.assertEqual(parse_tagged_translations('{"1": "Một"}', ["1"]), {"1": "Một"})
+        # Single-item batch tolerates omitted <<<1>>> tag from local models.
+        self.assertEqual(parse_tagged_translations("Chỉ có một đoạn.", ["1"]), {"1": "Chỉ có một đoạn."})
+        # Multi-item batch without <<<key>>> tags must still raise.
+        with self.assertRaisesRegex(ValueError, "<<<key>>>"):
+            parse_tagged_translations("Không có thẻ nào.", ["1", "2"])
 
     def test_gemini_streaming_emits_items_incrementally(self) -> None:
         class _StreamModels:
@@ -320,7 +333,8 @@ class AiHelperTests(unittest.TestCase):
     def test_ollama_helpers_strip_think_and_handle_offline(self) -> None:
         import requests
 
-        self.assertEqual(recommended_batch_limits("ollama"), (900, 8))
+        self.assertEqual(recommended_batch_limits("ollama"), (550, 4))
+        self.assertEqual(recommended_batch_limits("ollama", "translategemma:4b"), (450, 1))
         self.assertEqual(recommended_batch_limits("gemini"), (2500, 20))
 
         models = list_ollama_models(
@@ -345,6 +359,520 @@ class AiHelperTests(unittest.TestCase):
                 provider="ollama",
                 http_post=offline_post,
             )
+
+    def test_openai_compatible_sse_decodes_utf8_bytes_without_mojibake(self) -> None:
+        sse_lines = [
+            b'data: {"choices": [{"delta": {"content": "<<<1>>>\\n"}}]}',
+            'data: {"choices": [{"delta": {"content": "Đột nhiên, đôi mắt sáng rực."}}]}'.encode("utf-8"),
+            b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 30, "completion_tokens": 11}}',
+            b"data: [DONE]",
+        ]
+
+        class _StreamResp:
+            status_code = 200
+            encoding = "ISO-8859-1"
+            text = ""
+
+            def iter_lines(self, decode_unicode: bool = False):
+                assert decode_unicode is False
+                return iter(sse_lines)
+
+        res = translate_paragraphs_batch(
+            [{"id": 10, "raw_text": "突然、目が輝いた。"}],
+            [],
+            provider="openai",
+            api_key="sk-test",
+            model="gpt-4o-mini",
+            stream=True,
+            http_post=lambda *_args, **_kwargs: _StreamResp(),
+        )
+        self.assertEqual(res.translations[10], "Đột nhiên, đôi mắt sáng rực.")
+        self.assertEqual(res.input_tokens, 30)
+        self.assertEqual(res.output_tokens, 11)
+
+    def test_ollama_native_streams_ndjson_with_utf8_and_qwen3_options(self) -> None:
+        calls: list[dict] = []
+        ndjson_lines = [
+            json.dumps({"message": {"role": "assistant", "content": "<<<1>>>\nĐột nhiên, "}}).encode("utf-8"),
+            json.dumps({"message": {"role": "assistant", "content": "Luka cựa mình thức dậy."}}).encode("utf-8"),
+            json.dumps(
+                {
+                    "done": True,
+                    "done_reason": "stop",
+                    "prompt_eval_count": 140,
+                    "eval_count": 22,
+                }
+            ).encode("utf-8"),
+        ]
+
+        class _NdjsonResp:
+            status_code = 200
+            encoding = "ISO-8859-1"
+            text = ""
+
+            def iter_lines(self, decode_unicode: bool = False):
+                assert decode_unicode is False
+                return iter(ndjson_lines)
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            calls.append({"url": url, "json": dict(json), "stream": stream})
+            if len(calls) == 1:
+                return SimpleNamespace(status_code=400, text="unknown field: think", json=lambda: {})
+            return _NdjsonResp()
+
+        streamed: list[tuple[int, str]] = []
+        res = translate_paragraphs_batch(
+            [{"id": 7, "raw_text": "ルカは毛布にくるまった。"}],
+            [],
+            provider="ollama",
+            base_url="http://localhost:11434/v1/",
+            model="qwen3:8b",
+            stream=True,
+            on_paragraph=lambda pid, txt: streamed.append((pid, txt)),
+            http_post=fake_post,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["url"], "http://localhost:11434/api/chat")
+        self.assertFalse(calls[0]["json"]["think"])
+        self.assertEqual(calls[0]["json"]["options"]["num_ctx"], 8192)
+        self.assertNotIn("think", calls[1]["json"])
+        self.assertEqual(res.translations[7], "Đột nhiên, Luka cựa mình thức dậy.")
+        self.assertEqual(streamed, [(7, "Đột nhiên, Luka cựa mình thức dậy.")])
+        self.assertEqual(res.input_tokens, 140)
+        self.assertEqual(res.output_tokens, 22)
+
+    def test_ollama_translategemma_uses_raw_prompt_and_strips_source_echo(self) -> None:
+        self.assertEqual(
+            _strip_source_echo("「おはよう」\nChào buổi sáng.", "「おはよう」"),
+            "Chào buổi sáng.",
+        )
+
+        calls: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            calls.append({"url": url, "json": dict(json)})
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"role": "assistant", "content": "「おはよう」\nChào buổi sáng."},
+                    "prompt_eval_count": 50,
+                    "eval_count": 10,
+                },
+            )
+
+        res = translate_paragraphs_batch(
+            [{"id": 1, "raw_text": "「おはよう」"}],
+            [],
+            provider="ollama",
+            model="translategemma:4b",
+            stream=False,
+            http_post=fake_post,
+        )
+        self.assertEqual(calls[0]["url"], "http://localhost:11434/api/chat")
+        self.assertEqual(len(calls[0]["json"]["messages"]), 1)
+        self.assertIn("Please translate the following Japanese text into Vietnamese:\n\n\n「おはよう」", calls[0]["json"]["messages"][0]["content"])
+        self.assertEqual(res.translations[1], "Chào buổi sáng.")
+
+        with self.assertRaisesRegex(ValueError, "lặp lại nguyên văn tiếng Nhật"):
+            translate_paragraphs_batch(
+                [{"id": 2, "raw_text": "「おはよう」"}],
+                [],
+                provider="ollama",
+                model="translategemma:4b",
+                stream=False,
+                http_post=lambda *_args, **_kwargs: SimpleNamespace(
+                    status_code=200,
+                    text="",
+                    json=lambda: {"message": {"content": "「おはよう」\n「おはよう」"}},
+                ),
+            )
+
+    def test_rejects_chinese_leak_and_skips_poisoned_context(self) -> None:
+        self.assertTrue(_has_cjk_leak("「為什麼佔領了我的床？」"))
+        self.assertTrue(_has_cjk_leak("卢卡抱着被子，揉着眼睛，显得十分困倦。"))
+        self.assertTrue(_has_cjk_leak("trên má có dấu vết枕头的痕迹。"))
+        self.assertFalse(_has_cjk_leak("「Sao cậu lại chiếm giường của tôi thế?」"))
+        self.assertFalse(_has_cjk_leak("Nghe thấy danh hiệu 「勇者」, cả lớp im phăng phắc."))
+
+        captured_prompts: list[str] = []
+        emitted: list[tuple[int, str]] = []
+
+        def leak_post(url, headers=None, json=None, timeout=None, stream=False):
+            captured_prompts.append(json["messages"][-1]["content"])
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {
+                        "content": "<<<1>>>\n「Vâng」\n<<<2>>>\n「為什麼佔領了我的床？」",
+                    }
+                },
+            )
+
+        with self.assertRaisesRegex(ValueError, "tiếng Trung/tiếng Nhật"):
+            translate_paragraphs_batch(
+                [
+                    {"id": 5, "raw_text": "「はい」"},
+                    {"id": 6, "raw_text": "「どうして僕のベッドを占領している？」"},
+                ],
+                [],
+                context_paragraphs=[
+                    {"raw_text": "「おはよう」", "translated_text": "「Chào buổi sáng」"},
+                    {"raw_text": "ルカは眠そうだ。", "translated_text": "卢卡看起来很困。"},
+                ],
+                provider="ollama",
+                model="qwen2.5:7b",
+                stream=False,
+                on_paragraph=lambda pid, txt: emitted.append((pid, txt)),
+                http_post=leak_post,
+            )
+
+        # Valid Vietnamese #5 emitted cleanly; leaked Chinese #6 was NOT emitted/saved.
+        self.assertEqual(emitted, [(5, "「Vâng」")])
+        # Poisoned Chinese context was excluded from prompt while valid Vietnamese context remained.
+        self.assertIn("Chào buổi sáng", captured_prompts[0])
+        self.assertNotIn("卢卡看起来很困", captured_prompts[0])
+
+    def test_auto_retries_cjk_leak_and_recovers_cleanly(self) -> None:
+        calls: list[str] = []
+        emitted: list[tuple[int, str]] = []
+
+        def flaky_cjk_post(url, headers=None, json=None, timeout=None, stream=False):
+            calls.append(json["messages"][-1]["content"])
+            if len(calls) == 1:
+                content = "<<<1>>>\n「Vâng」\n<<<2>>>\n「……明天开始认真」"
+            else:
+                content = "<<<2>>>\n「……Từ mai mình sẽ nghiêm túc.」"
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"message": {"content": content}, "prompt_eval_count": 30, "eval_count": 10},
+            )
+
+        res = translate_paragraphs_batch(
+            [
+                {"id": 10, "para_order": 3, "raw_text": "「はい」"},
+                {"id": 11, "para_order": 4, "raw_text": "「……明日から本気出す」"},
+            ],
+            [],
+            provider="ollama",
+            model="qwen2.5:7b",
+            stream=False,
+            on_paragraph=lambda pid, txt: emitted.append((pid, txt)),
+            http_post=flaky_cjk_post,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res.translations[10], "「Vâng」")
+        self.assertEqual(res.translations[11], "「……Từ mai mình sẽ nghiêm túc.」")
+        self.assertEqual(dict(emitted)[11], "「……Từ mai mình sẽ nghiêm túc.」")
+
+    def test_extract_glossary_flattens_dict_character_sheet(self) -> None:
+        extracted = extract_glossary_with_ai(
+            [{"raw_text": "「ルカ、おはよう」", "translated_text": "「Ruka, chào buổi sáng」"}],
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_post=lambda *_args, **_kwargs: SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "terms": [{"term_jp": "ルカ", "term_vi": "Ruka", "category": "character", "note": ""}],
+                                "character_sheet": {"Amamiya Minato": {"xưng": "tôi"}, "Hoshino Ruka": "xưng tôi/cô"},
+                            }
+                        )
+                    }
+                },
+            ),
+        )
+        self.assertIn("- Amamiya Minato: xưng: tôi", extracted["character_sheet"])
+        self.assertIn("- Hoshino Ruka: xưng tôi/cô", extracted["character_sheet"])
+        self.assertNotIn("{", extracted["character_sheet"])
+
+    def test_normalize_dialogue_quotes_and_foreign_audit(self) -> None:
+        self.assertEqual(
+            normalize_dialogue_quotes("'Có chứ.'", "「あります」", quote_style="jp"),
+            "「Có chứ.」",
+        )
+        self.assertEqual(
+            normalize_dialogue_quotes("「 Khoan đã! 」", "「待って！」", quote_style="vi"),
+            '"Khoan đã!"',
+        )
+        self.assertEqual(
+            normalize_dialogue_quotes(
+                "Cô phản đối: «Ánh sáng quá mạnh», rồi nhắm mắt.",
+                "彼女は「まぶしい」と抗議した。",
+                quote_style="jp",
+            ),
+            "Cô phản đối: 「Ánh sáng quá mạnh」, rồi nhắm mắt.",
+        )
+
+        # Foreign leak & Glossary mismatch detection
+        self.assertEqual(find_foreign_word_leaks("「Văn hóa siesta sao」"), ["siesta"])
+        self.assertEqual(find_foreign_word_leaks("Hoshino Ruka và Amamiya Minato đi học."), [])
+
+        glossary = [{"term_jp": "ルカ", "term_vi": "Ruka", "note": ""}]
+        issues = audit_translation_issues(
+            "ルカは毛布にくるまった。",
+            "Lucy quấn chăn vào người.",
+            glossary,
+            quote_style="jp",
+        )
+        self.assertTrue(any("Ruka" in i for i in issues))
+
+        quote_issues = audit_translation_issues(
+            "「はい」",
+            "'Vâng'",
+            glossary,
+            quote_style="jp",
+        )
+        self.assertTrue(any("ngoặc thoại" in i for i in quote_issues))
+
+    def test_translate_normalizes_quotes_and_auto_retries_foreign_leak(self) -> None:
+        calls: list[str] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            prompt_text = json["messages"][-1]["content"]
+            calls.append(prompt_text)
+            if len(calls) == 1:
+                content = "<<<1>>>\n'Có chứ.'\n<<<2>>>\n'Người tương lai cũng có văn hóa siesta sao?'"
+            else:
+                content = "<<<2>>>\n'Người tương lai cũng có văn hóa ngủ nướng sao?'"
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": content},
+                    "prompt_eval_count": 40,
+                    "eval_count": 15,
+                },
+            )
+
+        emitted: list[tuple[int, str]] = []
+        res = translate_paragraphs_batch(
+            [
+                {"id": 1, "raw_text": "「はい」"},
+                {"id": 2, "raw_text": "「未来人にも二度寝の文化があるんだな」"},
+            ],
+            [],
+            provider="ollama",
+            model="qwen2.5:7b",
+            quote_style="jp",
+            stream=False,
+            on_paragraph=lambda pid, txt: emitted.append((pid, txt)),
+            http_post=fake_post,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertIn("siesta", calls[1])
+        self.assertEqual(res.translations[1], "「Có chứ.」")
+        self.assertEqual(res.translations[2], "「Người tương lai cũng có văn hóa ngủ nướng sao?」")
+        self.assertEqual(dict(emitted)[2], "「Người tương lai cũng có văn hóa ngủ nướng sao?」")
+
+    def test_detect_katakana_and_extract_glossary_with_ai(self) -> None:
+        paras = [
+            {"raw_text": "星野ルカは笑った。", "translated_text": "Hoshino Ruka mỉm cười."},
+            {"raw_text": "「ルカ、おはよう」", "translated_text": "「Ruka, chào buổi sáng」"},
+        ]
+        missing = detect_unregistered_katakana(paras, [], min_count=2)
+        self.assertEqual(missing, [("ルカ", 2)])
+        self.assertEqual(detect_unregistered_katakana(paras, [{"term_jp": "ルカ"}], min_count=2), [])
+
+        extracted = extract_glossary_with_ai(
+            paras,
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_post=lambda *_args, **_kwargs: SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "terms": [
+                                    {"term_jp": "星野ルカ", "term_vi": "Hoshino Ruka", "category": "character", "note": "Nữ chính"},
+                                    {"term_jp": "ルカ", "term_vi": "Ruka", "category": "character", "note": "Tên gọi"},
+                                ],
+                                "character_sheet": "- Ruka: nữ chính, xưng tôi/em.",
+                            }
+                        )
+                    },
+                    "prompt_eval_count": 70,
+                    "eval_count": 30,
+                },
+            ),
+        )
+        self.assertEqual(len(extracted["terms"]), 2)
+        self.assertEqual(extracted["terms"][1]["term_vi"], "Ruka")
+        self.assertIn("Ruka", extracted["character_sheet"])
+
+    def test_translate_image_text_across_providers_and_no_text_case(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        # 1. Gemini Vision (mocked client) returning extracted text + quote normalization
+        gemini_calls: list[dict] = []
+
+        class _VisionModels:
+            def generate_content(self, **kwargs):
+                gemini_calls.append(kwargs)
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "has_text": True,
+                            "extracted_jp": "「おはよう、湊」 / 青葉高校",
+                            "caption_vi": "Bảng hiệu: 'Trường Cao trung Aoba' · Thoại: 'Chào buổi sáng, Minato'",
+                        }
+                    ),
+                    usage_metadata=SimpleNamespace(prompt_token_count=200, candidates_token_count=35),
+                )
+
+        res_gem = translate_image_text(
+            tiny_png,
+            filename="illust01.png",
+            glossary_terms=[{"term_jp": "湊", "term_vi": "Minato", "note": ""}],
+            quote_style="jp",
+            provider="gemini",
+            client=SimpleNamespace(models=_VisionModels()),
+        )
+        self.assertTrue(res_gem["has_text"])
+        self.assertEqual(res_gem["extracted_jp"], "「おはよう、湊」 / 青葉高校")
+        self.assertEqual(
+            res_gem["caption_vi"],
+            "Bảng hiệu: 「Trường Cao trung Aoba」 · Thoại: 「Chào buổi sáng, Minato」",
+        )
+        self.assertIsInstance(gemini_calls[0]["contents"], list)
+        self.assertEqual(len(gemini_calls[0]["contents"]), 2)
+
+        # 2. Ollama Vision: sends `images: [base64]`, handles `has_text=False`, and explains non-vision models
+        ollama_calls: list[dict] = []
+
+        def ollama_no_text_post(url, headers=None, json=None, timeout=None, stream=False):
+            ollama_calls.append(dict(json))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": '{"has_text": false, "extracted_jp": "", "caption_vi": ""}'},
+                    "prompt_eval_count": 90,
+                    "eval_count": 12,
+                },
+            )
+
+        res_ol = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="translategemma:4b",
+            http_post=ollama_no_text_post,
+        )
+        self.assertFalse(res_ol["has_text"])
+        self.assertEqual(res_ol["caption_vi"], "")
+        self.assertEqual(len(ollama_calls[0]["messages"][-1]["images"]), 1)
+
+        with self.assertRaisesRegex(RuntimeError, "không hỗ trợ đọc ảnh"):
+            translate_image_text(
+                tiny_png,
+                provider="ollama",
+                model="qwen2.5:7b",
+                http_post=lambda *_a, **_kw: SimpleNamespace(
+                    status_code=400,
+                    text="this model does not support images / vision",
+                    json=lambda: {},
+                ),
+            )
+
+        # 3. OpenAI Vision: sends multipart `image_url`
+        openai_calls: list[dict] = []
+
+        def openai_post(url, headers=None, json=None, timeout=None, stream=False):
+            openai_calls.append(dict(json))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"has_text": true, "extracted_jp": "注意", "caption_vi": "Biển báo: Chú ý"}'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 14},
+                },
+            )
+
+        res_oa = translate_image_text(
+            tiny_png,
+            filename="sign.png",
+            provider="openai",
+            api_key="sk-test",
+            http_post=openai_post,
+        )
+        self.assertTrue(res_oa["has_text"])
+        self.assertEqual(res_oa["caption_vi"], "Biển báo: Chú ý")
+        content_parts = openai_calls[0]["messages"][-1]["content"]
+        self.assertEqual(content_parts[1]["type"], "image_url")
+        self.assertTrue(content_parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_ollama_vision_auto_fallback_and_single_cjk_retry(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        chat_calls: list[dict] = []
+
+        def fake_get(url, timeout=None):
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "translategemma:4b"}]},
+            )
+
+        def fake_post(url, headers=None, json=None, timeout=None, stream=False):
+            if url.endswith("/api/show"):
+                model_q = (json or {}).get("model")
+                caps = ["completion", "vision"] if model_q == "translategemma:4b" else ["completion"]
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"capabilities": caps})
+
+            chat_calls.append(dict(json or {}))
+            if len(chat_calls) == 1:
+                # First answer leaks a single untranslated kanji inside `caption_vi`.
+                return SimpleNamespace(
+                    status_code=200,
+                    text="",
+                    json=lambda: {
+                        "message": {"content": '{"has_text": true, "extracted_jp": "房", "caption_vi": "Bảng hiệu: \'房\'"}'},
+                        "prompt_eval_count": 50,
+                        "eval_count": 10,
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": '{"has_text": true, "extracted_jp": "房", "caption_vi": "Bảng hiệu: Phòng"}'},
+                    "prompt_eval_count": 60,
+                    "eval_count": 12,
+                },
+            )
+
+        res = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_get=fake_get,
+            http_post=fake_post,
+        )
+        self.assertEqual(res["model"], "translategemma:4b")
+        self.assertEqual(res["fallback_from_model"], "qwen2.5:7b")
+        self.assertEqual(res["caption_vi"], "Bảng hiệu: Phòng")
+        self.assertEqual(len(chat_calls), 2)
+        self.assertEqual(chat_calls[0]["model"], "translategemma:4b")
 
 
 if __name__ == "__main__":
