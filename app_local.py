@@ -6,9 +6,9 @@ import csv
 import html
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import streamlit as st
 
@@ -21,13 +21,23 @@ from core.ai_helper import (
     QUOTE_STYLES,
     TERM_MODES,
     THINKING_LEVELS,
+    TranslationResult,
     audit_translation_issues,
+    detect_toc_titles_from_images,
     detect_unregistered_katakana,
     extract_glossary_with_ai,
+    get_configured_api_keys,
+    is_passthru_line,
     list_ollama_models,
+    list_ollama_vision_models,
     normalize_dialogue_quotes,
+    polish_paragraphs_batch,
     prefilter_paragraphs,
     recommended_batch_limits,
+    recommended_polish_limits,
+    resolve_base_url,
+    resolve_model_name,
+    resolve_optional_api_key,
     split_adaptive_batches,
     translate_image_text,
     translate_paragraphs_batch,
@@ -54,10 +64,16 @@ from core.database import (
     update_series,
     update_series_character_sheet,
     update_series_source_epub,
+    update_series_style_examples,
     upsert_glossary_term,
 )
 from core.epub_exporter import export_series_to_epub
-from core.epub_parser import extract_epub_images, import_epub_to_db, resplit_series_from_epub
+from core.epub_parser import (
+    extract_epub_images,
+    import_epub_to_db,
+    inspect_epub_toc_status,
+    resplit_series_from_epub,
+)
 from core.glossary import find_terms_in_text, highlight_terms_html
 
 DEFAULT_UI_PROVIDER = "ollama"
@@ -190,6 +206,186 @@ class AISettings:
             "thinking_level": self.thinking_level,
         }
 
+    def vision_call_kwargs(self) -> dict[str, Any]:
+        kw = self.call_kwargs()
+        if self.vision_model:
+            kw["model"] = self.vision_model
+        return kw
+
+
+_SHORT_PROVIDER_LABELS: dict[str, str] = {
+    "ollama": "Ollama (Local 0đ)",
+    "gemini": "Google Gemini",
+    "openai": "OpenAI (ChatGPT)",
+    "openai_compatible": "API Tương thích OpenAI",
+}
+
+
+def _format_active_ai_banner(ai_settings: AISettings) -> str:
+    vis_note = (
+        (f" · Ảnh: `{ai_settings.vision_model}`" if ai_settings.vision_model else " · Ảnh: `Tự chọn Vision`")
+        if ai_settings.provider == "ollama"
+        else ""
+    )
+    return (
+        f"🤖 AI chính đang dùng (thanh bên): **{PROVIDERS[ai_settings.provider].label}** "
+        f"(`{ai_settings.model}`){vis_note}"
+    )
+
+
+def _model_candidates_for_provider(pid: str, *, is_vision: bool = False) -> list[str]:
+    """Return ordered deduplicated model list for `pid` from installed Ollama, `.env`, or presets."""
+    spec = PROVIDERS[pid]
+    candidates: list[str] = []
+    if is_vision and pid == "ollama":
+        candidates.extend(st.session_state.get("ollama_vision_models") or [])
+        candidates.extend(st.session_state.get("ollama_installed_models") or [])
+        candidates.extend(["qwen2.5vl:7b", "qwen3-vl", "translategemma:4b"])
+    elif pid == "ollama":
+        candidates.extend(st.session_state.get("ollama_installed_models") or [])
+        candidates.extend(spec.suggested_models)
+    else:
+        env_model = resolve_model_name("", provider=pid)
+        if env_model:
+            candidates.append(env_model)
+        candidates.extend(spec.suggested_models)
+    return list(dict.fromkeys(m for m in candidates if m))
+
+
+def _resolve_item_ai_settings(
+    base: AISettings,
+    override_provider: str | None,
+    override_model: str | None,
+    *,
+    is_vision: bool = False,
+) -> AISettings:
+    """Resolve effective AI settings for one paragraph, title batch, or image."""
+    pid = (override_provider or "").strip().lower()
+    custom_model = (override_model or "").strip()
+
+    if not pid or pid == "default" or pid not in PROVIDERS:
+        if not custom_model:
+            return base
+        return replace(
+            base,
+            model=base.model if is_vision else custom_model,
+            vision_model=custom_model if is_vision else base.vision_model,
+        )
+
+    explicit_key = str(st.session_state.get(f"ai_api_key_{pid}", "") or "")
+    resolved_key = resolve_optional_api_key(explicit_key, provider=pid) if pid != "ollama" else ""
+    sidebar_pid = str(st.session_state.get("ai_provider", "") or "").strip().lower()
+    resolved_url = resolve_base_url(
+        str(st.session_state.get("ai_base_url", "") or "") if pid == sidebar_pid else "",
+        provider=pid,
+    )
+    resolved_thinking = (
+        str(st.session_state.get("ai_thinking_level", "") or "").strip() or base.thinking_level
+        if pid == "gemini"
+        else base.thinking_level
+    )
+    fallback_model = base.model if pid == base.provider else resolve_model_name("", provider=pid)
+    chosen_model = custom_model or fallback_model
+    return AISettings(
+        provider=pid,
+        api_key=resolved_key,
+        model=fallback_model if (is_vision and pid == "ollama" and not custom_model) else chosen_model,
+        base_url=resolved_url,
+        thinking_level=resolved_thinking,
+        only_empty=base.only_empty,
+        quote_style=base.quote_style,
+        term_mode=base.term_mode,
+        vision_model=custom_model if is_vision else (base.vision_model if pid == "ollama" else ""),
+    )
+
+
+def _render_item_ai_override(
+    item_title: str,
+    *,
+    key_suffix: str,
+    base_ai: AISettings,
+    is_vision: bool = False,
+    as_expander: bool = True,
+    in_form: bool = True,
+) -> tuple[str, str]:
+    """Render a compact AI + model selector for one item (library action, paragraph, or image)."""
+    env_keys = get_configured_api_keys()
+    options = ["", *PROVIDERS.keys()]
+    ovr_key = f"ai_ovr_{key_suffix}"
+    pick_key = f"ai_mdl_pick_{key_suffix}"
+    mdl_key = f"ai_mdl_{key_suffix}"
+    if st.session_state.get(ovr_key) not in options:
+        st.session_state[ovr_key] = ""
+
+    def _fmt_provider(pid: str) -> str:
+        if not pid:
+            base_short = _SHORT_PROVIDER_LABELS.get(base_ai.provider, PROVIDERS[base_ai.provider].label)
+            return f"Theo thanh bên ({base_short})"
+        label = _SHORT_PROVIDER_LABELS.get(pid, PROVIDERS[pid].label)
+        if pid != "ollama" and (env_keys.get(pid) or str(st.session_state.get(f"ai_api_key_{pid}", "") or "").strip()):
+            return f"{label} 🔑"
+        return label
+
+    active_ovr = str(st.session_state.get(ovr_key) or "")
+    target_pid = active_ovr if active_ovr in PROVIDERS else base_ai.provider
+    model_pool = _model_candidates_for_provider(target_pid, is_vision=is_vision)
+    if in_form and not active_ovr:
+        for other_pid in PROVIDERS:
+            if other_pid != target_pid:
+                model_pool.extend(_model_candidates_for_provider(other_pid, is_vision=is_vision))
+        model_pool = list(dict.fromkeys(model_pool))
+
+    pick_options = ["", *model_pool, "__custom__"]
+    if st.session_state.get(pick_key) not in pick_options:
+        st.session_state[pick_key] = ""
+
+    active_pick = str(st.session_state.get(pick_key) or "")
+    active_typed = str(st.session_state.get(mdl_key) or "").strip()
+    has_override = bool(active_ovr or active_typed or (active_pick and active_pick != "__custom__"))
+    badge = " (đang tùy chỉnh)" if has_override else ""
+
+    def _draw_controls() -> tuple[str, str]:
+        c1, c2 = st.columns(2)
+        chosen_pid = c1.selectbox(
+            "Nhà cung cấp AI",
+            options=options,
+            key=ovr_key,
+            format_func=_fmt_provider,
+        )
+        picked_m = c2.selectbox(
+            "Model riêng",
+            options=pick_options,
+            key=pick_key,
+            format_func=lambda m: (
+                "Theo mặc định AI trên"
+                if m == ""
+                else ("✍️ Nhập tên model khác..." if m == "__custom__" else m)
+            ),
+        )
+        typed_m = ""
+        if in_form or picked_m == "__custom__":
+            typed_m = st.text_input(
+                "Hoặc nhập tên model khác (tùy chọn)",
+                key=mdl_key,
+                placeholder="Tự động / model trên" if is_vision else base_ai.model,
+            )
+        else:
+            typed_m = str(st.session_state.get(mdl_key) or "")
+        effective_m = typed_m.strip() or ("" if picked_m in ("", "__custom__") else str(picked_m))
+        return str(chosen_pid or ""), effective_m
+
+    if as_expander:
+        with st.expander(f"🎛️ Chọn AI / Model riêng cho {item_title}{badge}", expanded=False):
+            return _draw_controls()
+    with st.container(border=True):
+        st.caption(f"🎛️ Chọn AI / Model riêng cho {item_title}{badge}")
+        return _draw_controls()
+
+
+def _parse_manual_toc_lines(raw_text: str) -> list[str]:
+    """Split user-supplied chapter list textarea into ordered non-empty chapter names."""
+    return [line.strip() for line in (raw_text or "").splitlines() if line.strip()]
+
 
 def _ai_translate_series_titles(series: dict[str, Any], ai_settings: AISettings) -> None:
     """Translate the series title and chapter titles in batches using AI."""
@@ -255,10 +451,14 @@ def _ai_translate_series_titles(series: dict[str, Any], ai_settings: AISettings)
 
 def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISettings) -> None:
     st.header("📚 Thư viện & Nhập EPUB")
+    st.caption(_format_active_ai_banner(ai_settings))
 
     last_title_notice = st.session_state.pop("last_title_notice", None)
     if last_title_notice:
         st.success(last_title_notice)
+    last_title_warning = st.session_state.pop("last_title_warning", None)
+    if last_title_warning:
+        st.warning(last_title_warning)
 
     with st.expander("➕ Nhập file EPUB tiếng Nhật mới", expanded=not series_list):
         with st.form("import_epub_form", clear_on_submit=True):
@@ -270,6 +470,23 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
             m3, m4 = st.columns(2)
             import_release = m3.text_input("Ngày phát hành (vd: 30.01.2026)")
             import_shelf = m4.text_input("Ngày lên kệ (để trống lấy ngày hôm nay)", placeholder="vd: 05.02.2026")
+            auto_scan_toc_img = st.checkbox(
+                "🖼️ Tự dùng AI Vision quét ảnh Mục lục (chỉ chạy khi EPUB không có mục lục dạng chữ)",
+                value=True,
+            )
+            import_toc_ovr, import_toc_mdl = _render_item_ai_override(
+                "quét ảnh Mục lục khi nhập",
+                key_suffix="lib_import_toc",
+                base_ai=ai_settings,
+                is_vision=True,
+                as_expander=False,
+                in_form=True,
+            )
+            import_manual_toc = st.text_area(
+                "Hoặc tự dán danh sách tên chương (tùy chọn — mỗi dòng 1 tên, dùng khi mục lục chỉ có ảnh)",
+                height=70,
+                placeholder="Bắt đầu\nChương 1: Cạm bẫy\nAe game thủ bắt đầu hành trình\nKết thúc",
+            )
             submitted = st.form_submit_button("Phân tích & Nhập vào thư viện", type="primary")
 
         if submitted:
@@ -279,6 +496,39 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                 RAW_EPUB_DIR.mkdir(parents=True, exist_ok=True)
                 dest = RAW_EPUB_DIR / Path(uploaded.name).name
                 dest.write_bytes(uploaded.getvalue())
+
+                resolved_toc_titles = _parse_manual_toc_lines(import_manual_toc)
+                resolved_toc_img = ""
+                if not resolved_toc_titles and auto_scan_toc_img:
+                    toc_info = inspect_epub_toc_status(dest)
+                    if toc_info["needs_image_toc"] and toc_info["front_images"]:
+                        import_vision_ai = _resolve_item_ai_settings(
+                            ai_settings,
+                            import_toc_ovr,
+                            import_toc_mdl,
+                            is_vision=True,
+                        )
+                        with st.spinner(
+                            f"EPUB không có mục lục chữ — đang dùng AI Vision kiểm tra {len(toc_info['front_images'])} ảnh đầu sách..."
+                        ):
+                            try:
+                                scan_res = detect_toc_titles_from_images(
+                                    toc_info["front_images"],
+                                    **import_vision_ai.vision_call_kwargs(),
+                                )
+                                if scan_res["found"]:
+                                    resolved_toc_titles = scan_res["titles"]
+                                    resolved_toc_img = scan_res["matched_filename"]
+                                    st.session_state["last_title_notice"] = (
+                                        f"AI Vision ({scan_res['model']}) đã nhận diện Mục lục từ ảnh `{resolved_toc_img}` "
+                                        f"({len(resolved_toc_titles)} chương: {', '.join(resolved_toc_titles)})."
+                                    )
+                            except Exception as exc:
+                                st.session_state["last_title_warning"] = (
+                                    f"Chưa quét được ảnh Mục lục bằng AI ({exc}). "
+                                    "Bạn vẫn có thể nhập danh sách chương hoặc quét lại trong mục Sửa thông tin bộ truyện."
+                                )
+
                 with st.spinner("Đang đọc EPUB và tách chương..."):
                     summary = import_epub_to_db(
                         dest,
@@ -287,6 +537,8 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                         illustrator=import_illustrator,
                         release_date=import_release,
                         shelf_date=import_shelf,
+                        toc_titles=resolved_toc_titles or None,
+                        toc_image_name=resolved_toc_img,
                     )
                 st.session_state["pending_series_id"] = summary["series_id"]
                 st.success(
@@ -353,6 +605,14 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                 meta_html = f'<div class="book-meta-list">{rows_html}</div>'
                 st.markdown(meta_html, unsafe_allow_html=True)
                 st.progress(pct, text=f"{s['chapter_count']} chương · Đã dịch {done}/{total} đoạn ({pct:.0%})")
+                lib_title_ovr, lib_title_mdl = _render_item_ai_override(
+                    f"dịch tên '{display_name}'",
+                    key_suffix=f"lib_titles_{s['id']}",
+                    base_ai=ai_settings,
+                    is_vision=False,
+                    as_expander=True,
+                    in_form=False,
+                )
 
             with top_right:
                 if st.button("Mở dịch", key=f"open_s_{s['id']}", use_container_width=True):
@@ -362,7 +622,8 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
 
                 if st.button("✨ AI dịch tên", key=f"ai_titles_{s['id']}", help="Dịch tên sách & tên tất cả chương", use_container_width=True):
                     try:
-                        _ai_translate_series_titles(s, ai_settings)
+                        title_ai = _resolve_item_ai_settings(ai_settings, lib_title_ovr, lib_title_mdl, is_vision=False)
+                        _ai_translate_series_titles(s, title_ai)
                     except Exception as exc:
                         st.error(f"Lỗi khi gọi AI: {exc}")
 
@@ -408,6 +669,13 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                         key=f"series_sheet_input_{s['id']}",
                         placeholder="Ví dụ: Nam chính (Boku) xưng 'tôi' với người lạ, 'tớ - cậu' với bạn; Luka gọi nam chính là 'anh'.",
                     )
+                    new_style = st.text_area(
+                        "Văn phong mẫu (Style Examples — 3–5 cặp JP => VI chuẩn gu)",
+                        value=s.get("style_examples", ""),
+                        height=80,
+                        key=f"series_style_input_{s['id']}",
+                        placeholder="Ví dụ:\nJP: 「お、おはようっ！」\nVI: 「Ch-Chào buổi sáng!」",
+                    )
                     if st.form_submit_button("Cập nhật"):
                         if new_jp.strip():
                             update_series(
@@ -419,22 +687,45 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                                 illustrator=new_illustrator,
                                 release_date=new_release,
                                 shelf_date=new_shelf,
+                                style_examples=new_style,
                             )
                             st.session_state.pop(f"tr_series_sheet_{s['id']}", None)
+                            st.session_state.pop(f"tr_series_style_{s['id']}", None)
                             _bump_rev("series_sheet", s["id"])
+                            _bump_rev("series_style", s["id"])
                             st.success("Đã cập nhật thông tin.")
                             st.rerun()
 
                 src_epub = (s.get("source_epub_path") or "").strip()
                 if src_epub and Path(src_epub).is_file():
-                    if st.button(
+                    custom_toc_raw = st.text_area(
+                        "Danh sách tên chương tùy chỉnh (tùy chọn — mỗi dòng 1 tên, dùng khi sách chỉ có ảnh Mục lục)",
+                        height=80,
+                        key=f"custom_toc_input_{s['id']}",
+                        placeholder="Để trống để tự phân tích; hoặc nhập mỗi dòng 1 tên chương theo đúng thứ tự trong sách...",
+                    )
+                    toc_ovr, toc_mdl = _render_item_ai_override(
+                        "quét ảnh Mục lục & chia chương",
+                        key_suffix=f"lib_toc_{s['id']}",
+                        base_ai=ai_settings,
+                        is_vision=True,
+                        as_expander=False,
+                        in_form=False,
+                    )
+                    rs1, rs2 = st.columns(2)
+                    if rs1.button(
                         "🔄 Phân chia lại chương từ EPUB gốc",
                         key=f"resplit_series_{s['id']}",
-                        help="Áp dụng thuật toán tách chương Light Novel mới mà vẫn giữ nguyên tên truyện, metadata, Glossary và các đoạn đã dịch.",
+                        help="Áp dụng thuật toán tách chương Light Novel (hoặc danh sách chương bạn vừa nhập) mà vẫn giữ nguyên tên truyện, metadata, Glossary và các đoạn đã dịch.",
+                        use_container_width=True,
                     ):
                         try:
+                            manual_list = _parse_manual_toc_lines(custom_toc_raw)
                             with st.spinner("Đang đọc lại cấu trúc chương từ EPUB gốc..."):
-                                res_split = resplit_series_from_epub(s["id"])
+                                res_split = resplit_series_from_epub(
+                                    s["id"],
+                                    toc_titles=manual_list or None,
+                                )
                             _nav_mem()["chapter_by_series"].pop(s["id"], None)
                             _bump_rev("ch_picker", s["id"])
                             st.session_state["last_title_notice"] = (
@@ -445,34 +736,96 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                         except Exception as exc:
                             st.error(f"Không thể phân chia lại chương: {exc}")
 
+                    if rs2.button(
+                        "🖼️ AI quét ảnh Mục lục & chia chương",
+                        key=f"ai_toc_resplit_{s['id']}",
+                        help="Dùng AI Vision kiểm tra các ảnh đầu sách để tìm ảnh Mục lục, trích danh sách chương và chia lại chương tự động.",
+                        use_container_width=True,
+                    ):
+                        try:
+                            toc_info = inspect_epub_toc_status(src_epub)
+                            if not toc_info["front_images"]:
+                                st.warning("Không tìm thấy ảnh đầu sách phù hợp để quét Mục lục.")
+                            else:
+                                toc_ai = _resolve_item_ai_settings(ai_settings, toc_ovr, toc_mdl, is_vision=True)
+                                with st.spinner(
+                                    f"Đang dùng AI Vision kiểm tra {len(toc_info['front_images'])} ảnh đầu sách..."
+                                ):
+                                    scan_res = detect_toc_titles_from_images(
+                                        toc_info["front_images"],
+                                        **toc_ai.vision_call_kwargs(),
+                                    )
+                                if not scan_res["found"]:
+                                    st.warning(
+                                        f"Đã kiểm tra {scan_res['scanned_count']} ảnh đầu sách bằng `{scan_res['model']}` "
+                                        "nhưng không nhận ra trang Mục lục rõ ràng. Bạn có thể tự nhập danh sách tên chương ở ô trên rồi bấm Phân chia lại."
+                                    )
+                                else:
+                                    res_split = resplit_series_from_epub(
+                                        s["id"],
+                                        toc_titles=scan_res["titles"],
+                                        toc_image_name=scan_res["matched_filename"],
+                                    )
+                                    _nav_mem()["chapter_by_series"].pop(s["id"], None)
+                                    _bump_rev("ch_picker", s["id"])
+                                    st.session_state["last_title_notice"] = (
+                                        f"AI ({scan_res['model']}) đọc Mục lục từ `{scan_res['matched_filename']}` "
+                                        f"({', '.join(scan_res['titles'])}) và chia lại thành {res_split['chapters_count']} chương "
+                                        f"(giữ {res_split['restored_count']} đoạn đã dịch)."
+                                    )
+                                    st.rerun()
+                        except Exception as exc:
+                            st.error(f"Lỗi khi AI quét ảnh Mục lục: {exc}")
+
 
 def _render_sidebar_ai_settings() -> AISettings:
     st.sidebar.divider()
-    with st.sidebar.expander("🤖 Trợ lý AI (Dịch nháp)", expanded=False):
+    env_keys = get_configured_api_keys()
+    with st.sidebar.expander("🤖 Trợ lý AI (Dịch & Biên tập)", expanded=False):
+        detected_env = [
+            f"`{PROVIDERS[pid].env_key}`"
+            for pid in ("gemini", "openai", "openai_compatible")
+            if env_keys.get(pid)
+        ]
+        if detected_env:
+            st.caption("🔐 Đã có key trong `.env`: " + ", ".join(detected_env))
+        else:
+            st.caption("💡 Có thể điền API Key vào `.env` để dùng tự động khi chọn Gemini / OpenAI / Proxy.")
+
         provider_ids = list(PROVIDERS.keys())
         default_idx = provider_ids.index(DEFAULT_UI_PROVIDER) if DEFAULT_UI_PROVIDER in provider_ids else 0
         provider = st.selectbox(
-            "Nhà cung cấp API",
+            "Nhà cung cấp AI chính",
             options=provider_ids,
             index=default_idx,
             format_func=lambda pid: PROVIDERS[pid].label,
             key="ai_provider",
+            help="Chọn 1 AI duy nhất tại đây — toàn bộ chức năng dịch trang, dịch/sửa đoạn, đọc ảnh, dịch tên và Glossary đều tự động dùng đúng AI & Model này.",
         )
         spec = PROVIDERS[provider]
 
-        # Initialize or reset model & base_url defaults whenever the user switches providers.
+        # Initialize or reset model, base URL & pickers cleanly when switching providers.
         if st.session_state.get("_prev_ai_provider") != provider:
-            st.session_state["ai_model_name"] = spec.default_model
-            st.session_state["ai_base_url"] = spec.default_base_url
+            init_model = resolve_model_name("", provider=provider)
+            st.session_state["ai_model_name"] = init_model
+            st.session_state["ai_base_url"] = resolve_base_url("", provider=provider)
+            st.session_state.pop("ai_model_picker", None)
+            st.session_state.pop("_prev_ai_model_picker", None)
             st.session_state["_prev_ai_provider"] = provider
 
-        api_key = ""
+        explicit_key = ""
         if spec.id != "ollama":
-            key_hint = f"để trống nếu dùng {spec.env_key}" if spec.requires_api_key else "tùy chọn với server local"
-            api_key = st.text_input(
-                f"API Key ({key_hint})",
+            has_env_key = bool(env_keys.get(spec.id))
+            key_label = (
+                f"API Key (tự nạp `{spec.env_key}` từ `.env` — nhập để ghi đè)"
+                if has_env_key
+                else f"API Key ({'hoặc điền `' + spec.env_key + '` vào `.env`' if spec.requires_api_key else 'tùy chọn với server local'})"
+            )
+            explicit_key = st.text_input(
+                key_label,
                 type="password",
                 key=f"ai_api_key_{provider}",
+                placeholder="Đã tự lấy từ .env ✓" if has_env_key else "",
             )
 
         base_url = ""
@@ -480,37 +833,68 @@ def _render_sidebar_ai_settings() -> AISettings:
             base_url = st.text_input("Base URL", key="ai_base_url")
 
         if spec.id == "ollama":
-            if st.button("🔄 Lấy model đã cài trên Ollama", use_container_width=True):
+            if st.button("🔄 Lấy danh sách model trên Ollama", use_container_width=True):
                 try:
-                    found = list_ollama_models(base_url or spec.default_base_url)
+                    target_ollama_url = base_url or spec.default_base_url
+                    found = list_ollama_models(target_ollama_url)
                     st.session_state["ollama_installed_models"] = found
+                    st.session_state["ollama_vision_models"] = list_ollama_vision_models(target_ollama_url)
                     if not found:
                         st.warning("Ollama đang chạy nhưng chưa tải model nào. Chạy `ollama pull qwen2.5:7b`.")
                 except Exception as exc:
                     st.error(str(exc))
 
-            installed_models = st.session_state.get("ollama_installed_models") or []
-            if installed_models:
-                chosen_installed = st.selectbox(
-                    "Model đang có sẵn trong Ollama",
-                    options=installed_models,
-                    key="ollama_model_picker",
-                )
-                if st.button("Dùng model này", use_container_width=True):
-                    st.session_state["ai_model_name"] = chosen_installed
-                    st.rerun()
+        preset_candidates = _model_candidates_for_provider(spec.id, is_vision=False)
+        cur_model = str(st.session_state.get("ai_model_name") or "").strip() or resolve_model_name("", provider=spec.id)
+        if cur_model and cur_model not in preset_candidates:
+            preset_candidates.insert(0, cur_model)
+        model_choices = list(dict.fromkeys(m for m in preset_candidates if m))
+        model_options = [*model_choices, "__custom__"]
 
-        model_name = st.text_input("Model", key="ai_model_name")
-        st.caption("Gợi ý: " + ", ".join(f"`{m}`" for m in spec.suggested_models))
+        if st.session_state.get("ai_model_picker") not in model_options:
+            st.session_state["ai_model_picker"] = cur_model if cur_model in model_choices else "__custom__"
+            st.session_state["_prev_ai_model_picker"] = st.session_state["ai_model_picker"]
+
+        picked_model = st.selectbox(
+            "Model dịch đoạn văn",
+            options=model_options,
+            key="ai_model_picker",
+            format_func=lambda m: "✍️ Nhập tên model khác..." if m == "__custom__" else m,
+        )
+        if picked_model != "__custom__" and picked_model != st.session_state.get("_prev_ai_model_picker"):
+            st.session_state["ai_model_name"] = picked_model
+        st.session_state["_prev_ai_model_picker"] = picked_model
+
+        model_name = st.text_input("Model đang dùng (hoặc sửa tay)", key="ai_model_name")
+        resolved_model = (model_name or "").strip() or resolve_model_name("", provider=spec.id)
 
         vision_model = ""
         if spec.id == "ollama":
-            vision_model = st.text_input(
-                "Model đọc ảnh (Vision — để trống sẽ tự chọn trên Ollama)",
-                key="ollama_vision_model",
-                placeholder="Tự động (vd: qwen2.5vl:7b, translategemma:4b)",
-                help="Dùng riêng khi bấm AI đọc chữ ảnh nếu model dịch chính không hỗ trợ Vision.",
+            vis_choices = _model_candidates_for_provider("ollama", is_vision=True)
+            vis_options = ["", *vis_choices, "__custom__"]
+
+            if st.session_state.get("ollama_vision_picker") not in vis_options:
+                st.session_state["ollama_vision_picker"] = ""
+
+            picked_vis = st.selectbox(
+                "Model đọc ảnh (Vision)",
+                options=vis_options,
+                key="ollama_vision_picker",
+                format_func=lambda m: (
+                    "🔄 Tự động đổi model Vision phù hợp"
+                    if m == ""
+                    else ("✍️ Tự nhập tên model Vision..." if m == "__custom__" else m)
+                ),
+                help="Nếu để Tự động và model dịch văn bản không đọc được ảnh, hệ thống tự chuyển sang model Vision cài trên Ollama; hoặc bạn có thể chọn model cụ thể tại đây.",
             )
+            if picked_vis == "__custom__":
+                vision_model = st.text_input(
+                    "Tên model Vision tùy chỉnh",
+                    key="ollama_vision_model",
+                    placeholder="vd: qwen2.5vl:7b, translategemma:4b",
+                ).strip()
+            else:
+                vision_model = picked_vis
 
         thinking_level = DEFAULT_THINKING_LEVEL
         if spec.id == "gemini":
@@ -537,16 +921,27 @@ def _render_sidebar_ai_settings() -> AISettings:
         )
         only_empty = st.checkbox("Chỉ dịch các đoạn đang trống", value=True, key="ai_only_empty")
 
+    resolved_key = resolve_optional_api_key(explicit_key, provider=spec.id) if spec.id != "ollama" else ""
+    resolved_url = resolve_base_url(base_url, provider=spec.id)
+    summary_parts = [f"🤖 AI hiện tại: **{spec.label}**", f"`{resolved_model}`"]
+    if spec.id == "ollama":
+        summary_parts.append(f"Ảnh: `{vision_model}`" if vision_model else "Ảnh: `Tự động Vision`")
+    elif resolved_key:
+        summary_parts.append("🔑 Key tùy chỉnh" if explicit_key.strip() else "🔑 Key từ `.env`")
+    elif spec.requires_api_key:
+        summary_parts.append("⚠️ Chưa có API Key")
+    st.sidebar.caption(" · ".join(summary_parts))
+
     return AISettings(
-        provider=provider,
-        api_key=api_key,
-        model=model_name.strip() or spec.default_model,
-        base_url=base_url.strip() or spec.default_base_url,
+        provider=spec.id,
+        api_key=resolved_key,
+        model=resolved_model,
+        base_url=resolved_url,
         thinking_level=thinking_level,
         only_empty=only_empty,
         quote_style=quote_style,
         term_mode=term_mode,
-        vision_model=vision_model.strip(),
+        vision_model=vision_model,
     )
 
 
@@ -595,9 +990,6 @@ def _translate_one_image_paragraph(
         and not extract_image_filename(str(row["raw_text"]))
         and (row["translated_text"] or "").strip()
     ]
-    img_kwargs = ai_settings.call_kwargs()
-    if ai_settings.vision_model:
-        img_kwargs["model"] = ai_settings.vision_model
     result = translate_image_text(
         img_path,
         filename=img_path.name,
@@ -606,13 +998,87 @@ def _translate_one_image_paragraph(
         character_sheet=character_sheet,
         quote_style=ai_settings.quote_style,
         term_mode=ai_settings.term_mode,
-        **img_kwargs,
+        **ai_settings.vision_call_kwargs(),
     )
     if result["has_text"]:
         save_paragraph_translation(int(para["id"]), str(para["raw_text"]), note=result["caption_vi"])
         _bump_rev("img_note", int(para["id"]))
         _bump_rev("vi", int(para["id"]))
     return result
+
+
+def _latest_para_text(para: Mapping[str, Any]) -> str:
+    """Read current text from `st.session_state` if edited on page, else stored `translated_text`."""
+    pid = int(para["id"])
+    wkey = f"vi_{pid}_r{_get_rev('vi', pid)}"
+    if wkey in st.session_state:
+        return str(st.session_state.get(wkey) or "")
+    return str(para.get("translated_text") or "")
+
+
+def _translate_one_text_paragraph(
+    para: Mapping[str, Any],
+    *,
+    mode: str,
+    all_ch_full: Sequence[Mapping[str, Any]],
+    glossary_terms: Sequence[Mapping[str, Any]],
+    character_sheet: str,
+    style_examples: str,
+    scene_context: str,
+    ai_settings: AISettings,
+    edited_text: str | None = None,
+) -> TranslationResult:
+    """Translate, re-translate, or polish a single paragraph with surrounding chapter context."""
+    pid = int(para["id"])
+    order = int(para["para_order"])
+    raw_text = str(para["raw_text"])
+
+    context_paras = [
+        {"raw_text": p["raw_text"], "translated_text": _latest_para_text(p) or p["translated_text"]}
+        for p in all_ch_full
+        if int(p["para_order"]) < order and (_latest_para_text(p) or p["translated_text"] or "").strip()
+    ][-5:]
+    lookahead_paras = [
+        p
+        for p in all_ch_full
+        if int(p["para_order"]) > order and not is_passthru_line(str(p["raw_text"]))
+    ][:3]
+
+    if mode == "polish":
+        source_draft = (edited_text if edited_text is not None else _latest_para_text(para)).strip()
+        if not source_draft:
+            raise ValueError("Đoạn này chưa có bản dịch tiếng Việt để AI sửa.")
+        res = polish_paragraphs_batch(
+            [{**para, "translated_text": source_draft}],
+            glossary_terms,
+            context_paragraphs=context_paras,
+            lookahead_paragraphs=lookahead_paras,
+            character_sheet=character_sheet,
+            style_examples=style_examples,
+            scene_context=scene_context,
+            quote_style=ai_settings.quote_style,
+            term_mode=ai_settings.term_mode,
+            **ai_settings.call_kwargs(),
+        )
+    else:
+        res = translate_paragraphs_batch(
+            [{"id": pid, "raw_text": raw_text}],
+            glossary_terms,
+            context_paragraphs=context_paras,
+            lookahead_paragraphs=lookahead_paras,
+            character_sheet=character_sheet,
+            style_examples=style_examples,
+            scene_context=scene_context,
+            quote_style=ai_settings.quote_style,
+            term_mode=ai_settings.term_mode,
+            **ai_settings.call_kwargs(),
+        )
+
+    out_text = res.translations.get(pid, "")
+    if out_text:
+        save_paragraphs_batch([(pid, out_text, None)])
+        _bump_rev("vi", pid)
+    return res
 
 
 def _render_translate_page(
@@ -675,9 +1141,10 @@ def _render_translate_page(
     glossary_terms = list_glossary(series["id"])
 
     character_sheet = series.get("character_sheet", "")
+    style_examples = series.get("style_examples", "")
     st.header(f"✍️ {series['title_vi'] or series['title_jp']}")
     with st.expander(
-        "📘 Tên bộ truyện & Hồ sơ nhân vật (Character Sheet)",
+        "📘 Tên bộ truyện, Hồ sơ nhân vật & Văn phong mẫu",
         expanded=not (series["title_vi"] or "").strip(),
     ):
         b1, b2 = st.columns(2, gap="medium")
@@ -700,7 +1167,7 @@ def _render_translate_page(
                 st.rerun()
             if sb2.button("✨ AI dịch tên sách", key=f"ai_s_title_{series['id']}", use_container_width=True):
                 try:
-                    with st.spinner("Đang dịch tên bộ truyện..."):
+                    with st.spinner(f"Đang dùng {ai_settings.model} dịch tên bộ truyện..."):
                         res_title = translate_titles_batch(
                             [("series", series["title_jp"])],
                             glossary_terms,
@@ -721,17 +1188,26 @@ def _render_translate_page(
                     st.error(f"Lỗi khi gọi AI: {exc}")
 
         new_sheet = st.text_area(
-            "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — tự gửi kèm khi dịch)",
+            "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — tự gửi kèm khi dịch & biên tập)",
             value=character_sheet,
             height=105,
             key=f"tr_series_sheet_{series['id']}_r{_get_rev('series_sheet', series['id'])}",
             placeholder="Ví dụ:\n- Nhân vật chính (Boku): xưng 'tôi', thân thiết gọi Luka là 'cậu'.\n- Luka: xưng tên hoặc 'tôi', gọi nam chính là 'anh', giọng điềm tĩnh.",
         )
+        new_style = st.text_area(
+            "Văn phong mẫu (Style Examples — dán 3–5 câu JP => VI chuẩn gu để AI bắt chước giọng văn)",
+            value=style_examples,
+            height=95,
+            key=f"tr_series_style_{series['id']}_r{_get_rev('series_style', series['id'])}",
+            placeholder="Ví dụ:\nJP: 「お、おはようっ！」\nVI: 「Ch-Chào buổi sáng!」\nJP: 窓の外では冷たい雨が降っていた。\nVI: Ngoài khung cửa sổ, cơn mưa lạnh lẽo vẫn rơi rả rích.",
+        )
         sc1, sc2 = st.columns([1, 1.3])
-        if sc1.button("💾 Lưu Character Sheet", key=f"save_s_sheet_{series['id']}", use_container_width=True):
+        if sc1.button("💾 Lưu Hồ sơ & Văn phong mẫu", key=f"save_s_sheet_{series['id']}", use_container_width=True):
             update_series_character_sheet(series["id"], new_sheet)
+            update_series_style_examples(series["id"], new_style)
             st.session_state.pop(f"series_sheet_input_{series['id']}", None)
-            st.toast("Đã lưu Character Sheet!", icon="✅")
+            st.session_state.pop(f"series_style_input_{series['id']}", None)
+            st.toast("Đã lưu Hồ sơ nhân vật & Văn phong mẫu!", icon="✅")
             st.rerun()
         if sc2.button(
             "✨ AI quét tên nhân vật & Glossary (từ chương này)",
@@ -741,7 +1217,7 @@ def _render_translate_page(
         ):
             try:
                 all_ch_for_scan = get_paragraphs(chapter["id"])
-                with st.spinner("Đang phân tích tên nhân vật & thuật ngữ..."):
+                with st.spinner(f"Đang dùng {ai_settings.model} phân tích tên nhân vật & thuật ngữ..."):
                     extracted = extract_glossary_with_ai(
                         all_ch_for_scan,
                         existing_glossary=glossary_terms,
@@ -802,7 +1278,7 @@ def _render_translate_page(
                 st.rerun()
             if ch_ctrl3.button("✨ AI dịch tên", key=f"ai_ch_title_{chapter['id']}", use_container_width=True):
                 try:
-                    with st.spinner("Đang dịch tên chương..."):
+                    with st.spinner(f"Đang dùng {ai_settings.model} dịch tên chương..."):
                         res_ch = translate_titles_batch(
                             [("chapter", chapter["title_jp"])],
                             glossary_terms,
@@ -921,25 +1397,42 @@ def _render_translate_page(
                 st.session_state["last_ai_notice"] = f"Đã lưu {len(up_imgs)} ảnh vào thư mục minh họa."
                 st.rerun()
 
+    scene_context = st.text_input(
+        "🎬 Bối cảnh cảnh đang dịch (tùy chọn — giúp AI bắt đúng không khí & xưng hô)",
+        key=f"scene_ctx_ch_{chapter['id']}",
+        placeholder="Ví dụ: Đêm mưa trong phòng trọ, Kaguya và Iroha đang tranh luận căng thẳng chuyện livestream.",
+    )
+    st.caption(_format_active_ai_banner(ai_settings))
+
     ready_img_items = [(r, p_path) for r, _, p_path in page_img_items if p_path is not None]
     scan_imgs_clicked = False
     if ready_img_items:
-        act_ai, act_img, act_quote = st.columns([1.25, 1.15, 1.1])
+        act_ai, act_polish, act_img, act_quote = st.columns([1.1, 1.15, 1.05, 1.0])
         ai_clicked = act_ai.button(
             "✨ AI dịch nháp trang này",
-            help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
+            help="Gửi các đoạn trên trang kèm 5 câu trước + 3 câu sau, Glossary, Character Sheet & Văn phong mẫu",
+            use_container_width=True,
+        )
+        polish_clicked = act_polish.button(
+            "🪄 AI chuốt văn trang này",
+            help="Biên tập lại các bản dịch đang có trên trang cho mượt mà văn học, bỏ lặp từ và khớp mạch nhau",
             use_container_width=True,
         )
         scan_imgs_clicked = act_img.button(
-            f"🖼️ AI đọc chữ {len(ready_img_items)} ảnh trang này",
+            f"🖼️ AI đọc chữ {len(ready_img_items)} ảnh",
             help="Dùng AI Vision đọc chữ tiếng Nhật trên các ảnh minh họa của trang và lưu thành chú thích riêng (không đè lên ảnh).",
             use_container_width=True,
         )
     else:
-        act_ai, act_quote = st.columns([1.4, 1])
+        act_ai, act_polish, act_quote = st.columns([1.2, 1.2, 1.0])
         ai_clicked = act_ai.button(
             "✨ AI dịch nháp trang này",
-            help="Gửi các đoạn trên trang kèm tên chương (nếu trống), Glossary khớp & ngữ cảnh",
+            help="Gửi các đoạn trên trang kèm 5 câu trước + 3 câu sau, Glossary, Character Sheet & Văn phong mẫu",
+            use_container_width=True,
+        )
+        polish_clicked = act_polish.button(
+            "🪄 AI chuốt văn trang này",
+            help="Biên tập lại các bản dịch đang có trên trang cho mượt mà văn học, bỏ lặp từ và khớp mạch nhau",
             use_container_width=True,
         )
 
@@ -1008,27 +1501,42 @@ def _render_translate_page(
         )
         st.rerun()
 
-    if ai_clicked:
-        targets = [p for p in page_paras if not (p["translated_text"] or "").strip()] if ai_settings.only_empty else page_paras
-        need_chapter_title = (
-            bool((chapter["title_jp"] or "").strip())
-            and (not ai_settings.only_empty or not (chapter["title_vi"] or "").strip())
-        )
-        if not targets and not need_chapter_title:
-            st.info("Tất cả các đoạn trên trang này và tiêu đề chương đã có bản dịch.")
+    if ai_clicked or polish_clicked:
+        is_polish_mode = bool(polish_clicked)
+        if is_polish_mode:
+            targets = [
+                p for p in page_paras
+                if (p["translated_text"] or "").strip() and not is_passthru_line(str(p["raw_text"]))
+            ]
+            need_chapter_title = False
         else:
-            all_ch_paras = get_paragraphs(chapter["id"]) if only_untranslated else all_matching
-            first_order = targets[0]["para_order"] if targets else (all_ch_paras[-1]["para_order"] + 1 if all_ch_paras else 1)
+            targets = [p for p in page_paras if not (p["translated_text"] or "").strip()] if ai_settings.only_empty else page_paras
+            need_chapter_title = (
+                bool((chapter["title_jp"] or "").strip())
+                and (not ai_settings.only_empty or not (chapter["title_vi"] or "").strip())
+            )
+
+        if not targets and not need_chapter_title:
+            st.info(
+                "Trang này chưa có bản nháp tiếng Việt nào để chuốt văn."
+                if is_polish_mode
+                else "Tất cả các đoạn trên trang này và tiêu đề chương đã có bản dịch."
+            )
+        else:
+            first_order = targets[0]["para_order"] if targets else (all_ch_full[-1]["para_order"] + 1 if all_ch_full else 1)
             context_paras = [
-                p for p in all_ch_paras
+                p for p in all_ch_full
                 if p["para_order"] < first_order and (p["translated_text"] or "").strip()
-            ][-3:]
+            ][-5:]
             try:
-                tm = lookup_translation_memory(series["id"])
-                local_resolved, ai_targets, passthru_cnt, tm_cnt = prefilter_paragraphs(
-                    targets,
-                    translation_memory=tm,
-                )
+                if is_polish_mode:
+                    local_resolved, ai_targets, passthru_cnt, tm_cnt = {}, targets, 0, 0
+                else:
+                    tm = lookup_translation_memory(series["id"])
+                    local_resolved, ai_targets, passthru_cnt, tm_cnt = prefilter_paragraphs(
+                        targets,
+                        translation_memory=tm,
+                    )
 
                 # If the chapter title is also being translated in this run, avoid calling AI twice for a heading paragraph.
                 heading_dup_ids: list[int] = []
@@ -1043,24 +1551,30 @@ def _render_translate_page(
                     ai_targets = filtered_ai_targets
 
                 total_goal = len(targets) + (1 if need_chapter_title else 0)
-                progress = st.progress(0.0, text="Đang kiểm tra bộ nhớ dịch & ký tự đặc biệt...")
+                progress = st.progress(0.0, text="Đang chuẩn bị ngữ cảnh & Glossary..." if is_polish_mode else "Đang kiểm tra bộ nhớ dịch & ký tự đặc biệt...")
                 live_box = st.empty()
 
                 saved_ids: set[int] = set()
+                saved_texts: dict[int, str] = {}
                 streamed_lines: list[str] = []
                 para_order_by_id = {int(p["id"]): p["para_order"] for p in targets}
 
                 if local_resolved:
                     save_paragraphs_batch([(pid, text, None) for pid, text in local_resolved.items()])
-                    for pid in local_resolved:
+                    for pid, text in local_resolved.items():
                         _bump_rev("vi", pid)
                         saved_ids.add(pid)
+                        saved_texts[pid] = text
                     progress.progress(
                         min(1.0, len(saved_ids) / max(1, total_goal)),
                         text=f"Đã xử lý cục bộ {len(saved_ids)} đoạn (0 token)...",
                     )
 
-                max_chars, max_items = recommended_batch_limits(ai_settings.provider, ai_settings.model)
+                max_chars, max_items = (
+                    recommended_polish_limits(ai_settings.provider, ai_settings.model)
+                    if is_polish_mode
+                    else recommended_batch_limits(ai_settings.provider, ai_settings.model)
+                )
                 batches = split_adaptive_batches(ai_targets, max_chars=max_chars, max_items=max_items)
                 if need_chapter_title and not batches:
                     batches = [[]]
@@ -1071,12 +1585,13 @@ def _render_translate_page(
                 used_model = ai_settings.model
                 translated_title_done = False
                 running_context = list(context_paras)
+                action_verb = "chuốt văn" if is_polish_mode else "dịch"
 
                 def _refresh_progress(batch_idx: int, total_batches: int) -> None:
                     done_items = len(saved_ids) + (1 if translated_title_done else 0)
                     progress.progress(
                         min(1.0, done_items / max(1, total_goal)),
-                        text=f"Đang stream cụm {batch_idx}/{total_batches} ({used_model}) · Xong {len(saved_ids)}/{len(targets)} đoạn...",
+                        text=f"Đang {action_verb} & stream cụm {batch_idx}/{total_batches} ({used_model}) · Xong {len(saved_ids)}/{len(targets)} đoạn...",
                     )
 
                 for idx, batch in enumerate(batches, start=1):
@@ -1086,6 +1601,7 @@ def _render_translate_page(
                         save_paragraphs_batch([(pid, text, None)])
                         _bump_rev("vi", pid)
                         saved_ids.add(pid)
+                        saved_texts[pid] = text
                         order = para_order_by_id.get(pid, pid)
                         streamed_lines.append(f"**Đoạn #{order}:** {text}")
                         live_box.markdown("\n\n".join(streamed_lines[-8:]))
@@ -1102,24 +1618,67 @@ def _render_translate_page(
                             for pid in heading_dup_ids:
                                 _bump_rev("vi", pid)
                                 saved_ids.add(pid)
+                                saved_texts[pid] = title_vi
                         streamed_lines.append(f"**Tiêu đề chương:** {title_vi}")
                         live_box.markdown("\n\n".join(streamed_lines[-8:]))
 
-                    res = translate_paragraphs_batch(
-                        batch,
-                        glossary_terms,
-                        context_paragraphs=running_context,
-                        chapter_title_jp=chapter["title_jp"] if (need_chapter_title and idx == 1) else None,
-                        character_sheet=character_sheet,
-                        quote_style=ai_settings.quote_style,
-                        term_mode=ai_settings.term_mode,
-                        stream=True,
-                        on_paragraph=on_para_done,
-                        on_chapter_title=on_title_done,
-                        **ai_settings.call_kwargs(),
+                    last_batch_order = int(batch[-1]["para_order"]) if batch else 0
+                    batch_lookahead = (
+                        [
+                            p for p in all_ch_full
+                            if int(p["para_order"]) > last_batch_order and not is_passthru_line(str(p["raw_text"]))
+                        ][:3]
+                        if batch
+                        else []
                     )
 
-                    # Feed freshly translated pairs into the next adaptive batch's context window.
+                    if is_polish_mode:
+                        res = polish_paragraphs_batch(
+                            batch,
+                            glossary_terms,
+                            context_paragraphs=running_context,
+                            lookahead_paragraphs=batch_lookahead,
+                            character_sheet=character_sheet,
+                            style_examples=style_examples,
+                            scene_context=scene_context,
+                            quote_style=ai_settings.quote_style,
+                            term_mode=ai_settings.term_mode,
+                            stream=True,
+                            on_paragraph=on_para_done,
+                            **ai_settings.call_kwargs(),
+                        )
+                    else:
+                        res = translate_paragraphs_batch(
+                            batch,
+                            glossary_terms,
+                            context_paragraphs=running_context,
+                            lookahead_paragraphs=batch_lookahead,
+                            chapter_title_jp=chapter["title_jp"] if (need_chapter_title and idx == 1) else None,
+                            character_sheet=character_sheet,
+                            style_examples=style_examples,
+                            scene_context=scene_context,
+                            quote_style=ai_settings.quote_style,
+                            term_mode=ai_settings.term_mode,
+                            stream=True,
+                            on_paragraph=on_para_done,
+                            on_chapter_title=on_title_done,
+                            **ai_settings.call_kwargs(),
+                        )
+
+                    # Ensure DB matches final resolved batch translations even if stream fallback repaired an item.
+                    final_sync = [
+                        (pid, txt, None)
+                        for pid, txt in res.translations.items()
+                        if txt and saved_texts.get(pid) != txt
+                    ]
+                    if final_sync:
+                        save_paragraphs_batch(final_sync)
+                        for pid, txt, _ in final_sync:
+                            _bump_rev("vi", pid)
+                            saved_ids.add(pid)
+                            saved_texts[pid] = txt
+
+                    # Feed freshly processed pairs into the next adaptive batch's context window.
                     running_context = (
                         running_context
                         + [
@@ -1127,7 +1686,7 @@ def _render_translate_page(
                             for p in batch
                             if int(p["id"]) in res.translations
                         ]
-                    )[-3:]
+                    )[-5:]
 
                     total_in += res.input_tokens
                     total_out += res.output_tokens
@@ -1135,20 +1694,28 @@ def _render_translate_page(
                     used_model = res.model
 
                 progress.progress(1.0, text=f"Hoàn tất {len(saved_ids)}/{len(targets)} đoạn!")
-                title_note = " + tên chương" if translated_title_done else ""
-                local_total = passthru_cnt + tm_cnt + len(heading_dup_ids)
-                local_note = f" (tái sử dụng local: {local_total}, gọi AI: {len(batches)} lần)" if batches else f" (xử lý local 100%, 0 lần gọi AI)"
-                st.session_state["last_ai_notice"] = (
-                    f"AI đã dịch nháp {len(saved_ids)} đoạn{title_note}{local_note} · "
-                    f"Model: {used_model} · Glossary khớp: {matched_terms_max} · "
-                    f"Tokens: {total_in:,} in / {total_out:,} out"
-                )
+                if is_polish_mode:
+                    st.session_state["last_ai_notice"] = (
+                        f"AI đã biên tập & chuốt văn phong {len(saved_ids)} đoạn ({len(batches)} lần gọi) · "
+                        f"Model: {used_model} · Glossary khớp: {matched_terms_max} · "
+                        f"Tokens: {total_in:,} in / {total_out:,} out"
+                    )
+                else:
+                    title_note = " + tên chương" if translated_title_done else ""
+                    local_total = passthru_cnt + tm_cnt + len(heading_dup_ids)
+                    local_note = f" (tái sử dụng local: {local_total}, gọi AI: {len(batches)} lần)" if batches else " (xử lý local 100%, 0 lần gọi AI)"
+                    st.session_state["last_ai_notice"] = (
+                        f"AI đã dịch nháp {len(saved_ids)} đoạn{title_note}{local_note} · "
+                        f"Model: {used_model} · Glossary khớp: {matched_terms_max} · "
+                        f"Tokens: {total_in:,} in / {total_out:,} out"
+                    )
                 st.rerun()
             except Exception as exc:
                 st.session_state["last_ai_error"] = f"Lỗi khi gọi AI: {exc}"
                 st.rerun()
 
-    single_img_request: tuple[dict[str, Any], Path] | None = None
+    single_img_request: tuple[dict[str, Any], Path, str, str] | None = None
+    single_text_request: tuple[dict[str, Any], str, str, str] | None = None
     with st.form(f"translate_form_{chapter['id']}_{current_page}"):
         save_top = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary")
 
@@ -1182,7 +1749,17 @@ def _render_translate_page(
                             key=f"ai_img_btn_{p['id']}",
                             use_container_width=True,
                         ):
-                            single_img_request = (p, img_path)
+                            img_pid_ovr = str(st.session_state.get(f"ai_ovr_img_{p['id']}") or "")
+                            img_mdl_ovr = str(st.session_state.get(f"ai_mdl_img_{p['id']}") or "")
+                            single_img_request = (p, img_path, img_pid_ovr, img_mdl_ovr)
+                        img_ovr, img_mdl = _render_item_ai_override(
+                            f"ảnh #{p['para_order']}",
+                            key_suffix=f"img_{p['id']}",
+                            base_ai=ai_settings,
+                            is_vision=True,
+                        )
+                        if single_img_request is not None and int(single_img_request[0]["id"]) == int(p["id"]):
+                            single_img_request = (p, img_path, img_ovr, img_mdl)
                 st.divider()
                 continue
 
@@ -1216,14 +1793,50 @@ def _render_translate_page(
                 )
                 if issues:
                     st.caption("⚠️ " + " · ".join(issues))
+
+                has_draft = bool((p["translated_text"] or "").strip())
+                clicked_mode: str | None = None
+                if has_draft:
+                    p_edit_col, p_redo_col = st.columns(2)
+                    if p_edit_col.form_submit_button(
+                        f"🪄 AI sửa đoạn #{p['para_order']}",
+                        key=f"ai_para_edit_btn_{p['id']}",
+                        help="Chỉnh sửa / chuốt văn lại bản dịch hiện tại của đoạn này bằng AI đang chọn.",
+                        use_container_width=True,
+                    ):
+                        clicked_mode = "polish"
+                    if p_redo_col.form_submit_button(
+                        f"🔄 Dịch lại #{p['para_order']}",
+                        key=f"ai_para_redo_btn_{p['id']}",
+                        help="Dịch lại đoạn này từ nguyên văn tiếng Nhật bằng AI đang chọn.",
+                        use_container_width=True,
+                    ):
+                        clicked_mode = "retranslate"
+                else:
+                    if st.form_submit_button(
+                        f"✨ AI dịch đoạn #{p['para_order']}",
+                        key=f"ai_para_draft_btn_{p['id']}",
+                        help="Dịch riêng đoạn này (kèm ngữ cảnh trước/sau & Glossary).",
+                        use_container_width=True,
+                    ):
+                        clicked_mode = "draft"
+                para_ovr, para_mdl = _render_item_ai_override(
+                    f"đoạn #{p['para_order']}",
+                    key_suffix=f"para_{p['id']}",
+                    base_ai=ai_settings,
+                    is_vision=False,
+                )
+                if clicked_mode is not None:
+                    single_text_request = (p, clicked_mode, para_ovr, para_mdl)
             st.divider()
 
         save_bottom = st.form_submit_button("💾 Lưu bản dịch trang này", type="primary", key="save_bottom_btn")
 
     if single_img_request is not None:
-        target_p, target_img = single_img_request
+        target_p, target_img, img_ovr, img_mdl = single_img_request
+        eff_img_ai = _resolve_item_ai_settings(ai_settings, img_ovr, img_mdl, is_vision=True)
         try:
-            spin_model = ai_settings.vision_model or ai_settings.model
+            spin_model = eff_img_ai.vision_model or eff_img_ai.model
             with st.spinner(f"Đang dùng {spin_model} đọc chữ trong ảnh #{target_p['para_order']}..."):
                 res_single = _translate_one_image_paragraph(
                     target_p,
@@ -1231,7 +1844,7 @@ def _render_translate_page(
                     all_ch_full,
                     glossary_terms,
                     character_sheet,
-                    ai_settings,
+                    eff_img_ai,
                 )
             fb_single = (
                 f", tự động dùng Vision thay `{res_single['fallback_from_model']}`"
@@ -1250,6 +1863,37 @@ def _render_translate_page(
             st.rerun()
         except Exception as exc:
             st.session_state["last_ai_error"] = f"Lỗi khi đọc chữ ảnh #{target_p['para_order']}: {exc}"
+            st.rerun()
+
+    if single_text_request is not None:
+        target_p, action_mode, text_ovr, text_mdl = single_text_request
+        eff_ai = _resolve_item_ai_settings(ai_settings, text_ovr, text_mdl, is_vision=False)
+        edited_now = _latest_para_text(target_p)
+        verb_map = {"draft": "dịch", "polish": "chỉnh sửa", "retranslate": "dịch lại"}
+        verb = verb_map.get(action_mode, "xử lý")
+        try:
+            with st.spinner(
+                f"Đang dùng {eff_ai.model} ({PROVIDERS[eff_ai.provider].label}) {verb} đoạn #{target_p['para_order']}..."
+            ):
+                res_one = _translate_one_text_paragraph(
+                    target_p,
+                    mode=action_mode,
+                    all_ch_full=all_ch_full,
+                    glossary_terms=glossary_terms,
+                    character_sheet=character_sheet,
+                    style_examples=style_examples,
+                    scene_context=scene_context,
+                    ai_settings=eff_ai,
+                    edited_text=edited_now,
+                )
+            st.session_state["last_ai_notice"] = (
+                f"AI đã {verb} Đoạn #{target_p['para_order']} ({res_one.model} · {PROVIDERS[res_one.provider].label}) · "
+                f"Glossary khớp: {res_one.matched_glossary_count} · "
+                f"Tokens: {res_one.input_tokens:,} in / {res_one.output_tokens:,} out"
+            )
+            st.rerun()
+        except Exception as exc:
+            st.session_state["last_ai_error"] = f"Lỗi khi AI {verb} đoạn #{target_p['para_order']}: {exc}"
             st.rerun()
 
     if save_top or save_bottom:

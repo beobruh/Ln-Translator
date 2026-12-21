@@ -13,8 +13,9 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Sequence
 
 import ebooklib
 from bs4 import BeautifulSoup, Tag
@@ -45,7 +46,7 @@ _TOC_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _TOC_PAGE_SUFFIX_RE = re.compile(
-    r"(?:\s*[.…・─―\-　\t]{1,}\s*|\s+)(?:p\.?\s*)?\d+\s*(?:p|P|頁|ページ)?$"
+    r"[\s.…・─―\-　\t]+(?:p\.?\s*)?\d+\s*(?:p|P|頁|ページ)?$"
 )
 _BOILERPLATE_TOC_TITLES = frozenset({"cover", "start", "title", "titlepage", "表紙", "カバー"})
 _AFTERWORD_RE = re.compile(
@@ -456,12 +457,63 @@ def _lookup_image_metrics(
     return by_basename.get(ev.image_basename.lower())
 
 
+_JP_KANJI_NUMERALS = str.maketrans("〇一二三四五六七八九", "0123456789")
+
+
 def _normalize_chapter_label(text: str) -> str:
     """Normalize chapter labels for resilient TOC-to-heading matching."""
     nfkc = unicodedata.normalize("NFKC", text or "").strip()
     nfkc = _TOC_PAGE_SUFFIX_RE.sub("", nfkc).strip()
     cleaned = re.sub(r"[\s:：\-–—・.。]+", "", nfkc)
     return cleaned.lower()
+
+
+def _normalize_numeral_label(norm_text: str) -> str:
+    """Normalize Japanese kanji chapter numbers (`第一章` / `一章` -> `1章`) for fuzzy OCR/TOC alignment."""
+    s = re.sub(r"^第(?=[一二三四五六七八九十0-9])", "", norm_text)
+    s = re.sub(
+        r"([一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])(?=[章話幕節部回編]|$)",
+        lambda m: (
+            str(
+                (10 if "十" in m.group(0) else 0)
+                + (int(m.group(0).split("十")[0].translate(_JP_KANJI_NUMERALS)) * 10 - 10 if "十" in m.group(0) and m.group(0).split("十")[0] else 0)
+                + (int(m.group(0).split("十")[1].translate(_JP_KANJI_NUMERALS)) if "十" in m.group(0) and len(m.group(0).split("十")) > 1 and m.group(0).split("十")[1] else 0)
+                if "十" in m.group(0)
+                else int(m.group(0).translate(_JP_KANJI_NUMERALS))
+            )
+        ),
+        s,
+    )
+    return s
+
+
+def _chapter_titles_match(ev: _StreamEvent, toc_title: str) -> bool:
+    """Return True when a body text event corresponds to a TOC chapter title (exact, numeral, or fuzzy heading match)."""
+    raw = ev.text.strip()
+    if not raw or len(raw) > 95 or raw.startswith(("「", "『", '"')):
+        return False
+    norm_ev = _normalize_chapter_label(raw)
+    t_norm = _normalize_chapter_label(toc_title)
+    if not norm_ev or not t_norm:
+        return False
+    if norm_ev == t_norm:
+        return True
+
+    num_ev = _normalize_numeral_label(norm_ev)
+    num_t = _normalize_numeral_label(t_norm)
+    if num_ev and num_ev == num_t:
+        return True
+
+    # Guard against accidental substring hits inside narrative sentences.
+    is_prose_sentence = raw.endswith("。") and ev.tag_name not in ("h1", "h2", "h3")
+    if is_prose_sentence:
+        return False
+    if len(t_norm) >= 3 and len(raw) <= 75:
+        if t_norm in norm_ev or (ev.tag_name in ("h1", "h2") and norm_ev in t_norm):
+            return True
+    if len(t_norm) >= 4 and len(norm_ev) >= 4 and abs(len(num_ev) - len(num_t)) <= 4:
+        return SequenceMatcher(None, num_ev, num_t).ratio() >= 0.78
+    return False
 
 
 def _clean_toc_line(text: str) -> str:
@@ -605,14 +657,13 @@ def _parse_via_rich_toc(
     if not resolved:
         return None
 
-    # Validate TOC coverage: if spine has many documents/events but TOC only has 1 generic/short point,
+    # Validate TOC coverage: if spine has many events/documents but TOC only has 1 generic/short point,
     # let the Light Novel structural splitter take over.
     distinct_docs = len({ev.doc_href for ev in events})
-    if len(resolved) == 1 and distinct_docs >= 2:
+    if len(resolved) == 1:
         doc_events = sum(1 for ev in events if ev.doc_href == events[resolved[0][0]].doc_href)
-        if doc_events == 0 or (len(events) > 20 and _normalize_chapter_label(resolved[0][1]) in _BOILERPLATE_TOC_TITLES):
-            return None
-        if distinct_docs >= 3 and len(events) > 30:
+        is_boilerplate = _normalize_chapter_label(resolved[0][1]) in _BOILERPLATE_TOC_TITLES
+        if doc_events == 0 or (is_boilerplate and len(events) > 5) or (distinct_docs >= 3 and len(events) > 30):
             return None
 
     chapters: list[ParsedChapter] = []
@@ -632,6 +683,24 @@ def _parse_via_rich_toc(
             order += 1
 
     return chapters if chapters else None
+
+
+def _filter_non_prose_front_cards(
+    indices: list[int],
+    events: list[_StreamEvent],
+    body_end: int,
+    min_prose: int,
+) -> list[int]:
+    """Keep divider images followed by at least `min_prose` narrative lines before the next candidate."""
+    kept: list[int] = []
+    for idx_s, pos in enumerate(indices):
+        next_pos = indices[idx_s + 1] if idx_s + 1 < len(indices) else body_end
+        prose_after = sum(
+            1 for j in range(pos + 1, next_pos) if events[j].kind == "text" and len(events[j].text) > 10
+        )
+        if prose_after >= min_prose:
+            kept.append(pos)
+    return kept
 
 
 def _select_divider_image_indices(
@@ -655,29 +724,26 @@ def _select_divider_image_indices(
     if not body_imgs:
         return []
 
-    def _filter_with_prose(indices: list[int], min_prose: int) -> list[int]:
-        if expected_count is not None:
-            return indices
-        kept: list[int] = []
-        for idx_s, pos in enumerate(indices):
-            next_pos = indices[idx_s + 1] if idx_s + 1 < len(indices) else body_end
-            prose_after = sum(
-                1 for j in range(pos + 1, next_pos) if events[j].kind == "text" and len(events[j].text) > 10
-            )
-            if prose_after >= min_prose:
-                kept.append(pos)
-        return kept if len(kept) >= 2 else []
+    def _resolve_group(indices: list[int], min_prose: int) -> list[int]:
+        if expected_count is None:
+            kept = _filter_non_prose_front_cards(indices, events, body_end, min_prose)
+            return kept if len(kept) >= 2 else []
+        if len(indices) > expected_count:
+            trimmed = _filter_non_prose_front_cards(indices, events, body_end, min_prose)
+            if len(trimmed) == expected_count:
+                return trimmed
+        return indices
 
     # Group 1: Narrow vertical strips (e.g. 367x2048) or wide chapter banners.
     banners = [i for i, m in body_imgs if m.is_banner]
     if len(banners) >= 2:
-        return _filter_with_prose(banners, min_prose=2)
+        return _resolve_group(banners, min_prose=2)
 
     # Group 2: Sparse white title cards (`white_ratio >= 0.78`), distinct from full-bleed B&W illustrations.
     sparse = [i for i, m in body_imgs if m.is_sparse_card]
     dense_count = sum(1 for _, m in body_imgs if m.white_ratio < 0.70)
     if len(sparse) >= 2 and (dense_count >= 1 or (expected_count and abs(len(sparse) - expected_count) <= 1)):
-        return _filter_with_prose(sparse, min_prose=3)
+        return _resolve_group(sparse, min_prose=3)
 
     return []
 
@@ -703,13 +769,27 @@ def _split_light_novel_chapters(
     img_by_href: dict[str, _ImageMetrics],
     img_by_base: dict[str, _ImageMetrics],
     default_title: str,
+    *,
+    explicit_toc_titles: Sequence[str] | None = None,
+    toc_image_name: str = "",
 ) -> list[ParsedChapter]:
     """Split flattened spine events into true Light Novel chapters using TOC, headings, and divider images."""
     if not events:
         return []
 
+    explicit_list = [str(t).strip() for t in (explicit_toc_titles or ()) if str(t).strip()]
     inbook_toc = _detect_inbook_toc(events)
-    if inbook_toc is not None:
+    if explicit_list:
+        toc_titles = explicit_list
+        body_start = inbook_toc[1] + 1 if inbook_toc is not None else 0
+        if toc_image_name:
+            target_base = PurePosixPath(toc_image_name).name.lower()
+            for i in range(min(len(events), 250)):
+                ev = events[i]
+                if ev.kind == "image" and ev.image_basename.lower() == target_base:
+                    body_start = max(body_start, i + 1)
+                    break
+    elif inbook_toc is not None:
         _, toc_end_idx, toc_titles = inbook_toc
         body_start = toc_end_idx + 1
     else:
@@ -742,21 +822,14 @@ def _split_light_novel_chapters(
     # Collect text headings matching `toc_titles` in order (if TOC found) and/or standard chapter heading patterns.
     text_markers: list[tuple[int, str, str]] = []
     if toc_titles:
-        norm_targets = [(_normalize_chapter_label(t), t) for t in toc_titles]
         search_cursor = 0
         for i in range(body_start, body_end):
             ev = events[i]
             if ev.kind != "text":
                 continue
-            txt = ev.text.strip()
-            if not txt or len(txt) > 95 or txt.startswith(("「", "『", '"')):
-                continue
-            norm_ev = _normalize_chapter_label(txt)
-            if not norm_ev:
-                continue
-            for offset in range(search_cursor, len(norm_targets)):
-                t_norm, orig_title = norm_targets[offset]
-                if t_norm and (norm_ev == t_norm or (ev.tag_name in ("h1", "h2") and t_norm in norm_ev)):
+            for offset in range(search_cursor, len(toc_titles)):
+                orig_title = toc_titles[offset]
+                if _chapter_titles_match(ev, orig_title):
                     text_markers.append((i, orig_title, "text"))
                     search_cursor = offset + 1
                     break
@@ -863,17 +936,8 @@ def _is_document_item(item: Any) -> bool:
     return mt in _DOC_MEDIA_TYPES or (item.get_type() == ebooklib.ITEM_UNKNOWN and suffix in _DOC_EXTENSIONS)
 
 
-def parse_epub(epub_path: Path | str) -> ParsedBook:
-    """Parse an EPUB file into ordered chapters and cleaned Japanese paragraphs."""
-    path = Path(epub_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"EPUB file not found: {path}")
-
-    book = epub.read_epub(str(path), options={"ignore_ncx": True})
-    title_jp = _first_metadata(book, "title", default=path.stem)
-    author, illustrator, release_date = _extract_creators_and_date(book)
-    toc_entries = _collect_toc_entries(book.toc) or _read_ncx_toc_entries(book)
-
+def _load_epub_events(book: epub.EpubBook) -> list[_StreamEvent]:
+    """Extract flattened spine events across all non-navigation HTML/XHTML documents."""
     events: list[_StreamEvent] = []
     doc_counter = 0
     for spine_entry in book.spine:
@@ -899,11 +963,99 @@ def parse_epub(epub_path: Path | str) -> ParsedBook:
             continue
         events.extend(doc_events)
         doc_counter += 1
+    return events
 
-    chapters = _parse_via_rich_toc(events, toc_entries)
+
+def inspect_epub_toc_status(epub_path: Path | str, *, max_front_images: int = 8) -> dict[str, Any]:
+    """Inspect whether an EPUB already has a text/OPF TOC and collect front candidate TOC images if not."""
+    path = Path(epub_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"EPUB file not found: {path}")
+
+    book = epub.read_epub(str(path), options={"ignore_ncx": True})
+    toc_entries = _collect_toc_entries(book.toc) or _read_ncx_toc_entries(book)
+    events = _load_epub_events(book)
+
+    has_rich_toc = _parse_via_rich_toc(events, toc_entries) is not None
+    has_text_toc = _detect_inbook_toc(events) is not None
+    needs_image_toc = (not has_rich_toc) and (not has_text_toc)
+
+    img_by_href, img_by_base = _collect_image_metrics(book)
+    img_bytes_by_href: dict[str, bytes] = {}
+    img_bytes_by_base: dict[str, bytes] = {}
+    for item in book.get_items():
+        raw_name = item.get_name() or ""
+        suffix = PurePosixPath(raw_name).suffix.lower()
+        if item.get_type() == ebooklib.ITEM_IMAGE or suffix in _IMAGE_EXTENSIONS:
+            payload = item.get_content()
+            if payload:
+                norm_href = _normalize_href(raw_name)
+                img_bytes_by_href[norm_href] = payload
+                img_bytes_by_base[PurePosixPath(norm_href).name.lower()] = payload
+
+    front_images: list[tuple[str, bytes]] = []
+    seen_basenames: set[str] = set()
+    narrative_paras = 0
+    for ev in events[: min(len(events), 260)]:
+        if ev.kind == "text":
+            if len(ev.text) > 25 and not _is_toc_header(ev.text):
+                narrative_paras += 1
+                if narrative_paras >= 25:
+                    break
+            continue
+
+        metrics = _lookup_image_metrics(ev, img_by_href, img_by_base)
+        # Skip tall narrow vertical chapter banners (e.g. 367x2048) and tiny logos.
+        if metrics is not None and ((metrics.aspect_ratio < 0.45 and metrics.height >= 300) or max(metrics.width, metrics.height) < 150):
+            continue
+        bname = ev.image_basename
+        low_bname = bname.lower()
+        if low_bname in seen_basenames:
+            continue
+        payload = img_bytes_by_href.get(ev.image_href) or img_bytes_by_base.get(low_bname)
+        if payload:
+            front_images.append((bname, payload))
+            seen_basenames.add(low_bname)
+            if len(front_images) >= max_front_images:
+                break
+
+    return {
+        "has_rich_toc": has_rich_toc,
+        "has_text_toc": has_text_toc,
+        "needs_image_toc": needs_image_toc,
+        "front_images": front_images,
+    }
+
+
+def parse_epub(
+    epub_path: Path | str,
+    *,
+    toc_titles: Sequence[str] | None = None,
+    toc_image_name: str = "",
+) -> ParsedBook:
+    """Parse an EPUB file into ordered chapters and cleaned Japanese paragraphs."""
+    path = Path(epub_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"EPUB file not found: {path}")
+
+    book = epub.read_epub(str(path), options={"ignore_ncx": True})
+    title_jp = _first_metadata(book, "title", default=path.stem)
+    author, illustrator, release_date = _extract_creators_and_date(book)
+    toc_entries = _collect_toc_entries(book.toc) or _read_ncx_toc_entries(book)
+    events = _load_epub_events(book)
+
+    explicit_list = [str(t).strip() for t in (toc_titles or ()) if str(t).strip()]
+    chapters = None if explicit_list else _parse_via_rich_toc(events, toc_entries)
     if chapters is None:
         img_by_href, img_by_base = _collect_image_metrics(book)
-        chapters = _split_light_novel_chapters(events, img_by_href, img_by_base, default_title=title_jp)
+        chapters = _split_light_novel_chapters(
+            events,
+            img_by_href,
+            img_by_base,
+            default_title=title_jp,
+            explicit_toc_titles=explicit_list,
+            toc_image_name=toc_image_name,
+        )
 
     return ParsedBook(
         title_jp=title_jp,
@@ -953,12 +1105,14 @@ def import_epub_to_db(
     illustrator: str = "",
     release_date: str = "",
     shelf_date: str = "",
+    toc_titles: Sequence[str] | None = None,
+    toc_image_name: str = "",
     extract_images: bool = True,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Parse an EPUB file and persist its series, chapters, paragraphs, and images to SQLite."""
     resolved_epub = Path(epub_path)
-    parsed = parse_epub(resolved_epub)
+    parsed = parse_epub(resolved_epub, toc_titles=toc_titles, toc_image_name=toc_image_name)
     init_db(db_path)
 
     resolved_author = author.strip() or parsed.author
@@ -1010,6 +1164,8 @@ def import_epub_to_db(
 def resplit_series_from_epub(
     series_id: int,
     *,
+    toc_titles: Sequence[str] | None = None,
+    toc_image_name: str = "",
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Re-parse chapters from the linked source EPUB while preserving series metadata, glossary, and existing translations."""
@@ -1022,7 +1178,7 @@ def resplit_series_from_epub(
     if not src_str or not Path(src_str).is_file():
         raise FileNotFoundError("Không tìm thấy file EPUB gốc liên kết với bộ truyện này.")
 
-    parsed = parse_epub(src_str)
+    parsed = parse_epub(src_str, toc_titles=toc_titles, toc_image_name=toc_image_name)
     extract_epub_images(src_str, series_images_dir(series_id, db_path=db_path))
 
     # Snapshot any existing translations, notes, and chapter titles before replacing chapter rows.

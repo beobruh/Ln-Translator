@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import io
 import json
 import mimetypes
 import os
@@ -23,14 +24,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlparse
 
 import requests
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from core.glossary import find_terms_in_batch, find_terms_in_text
 
 DEFAULT_PROVIDER = "gemini"
 DEFAULT_MODEL = "gemini-3.8-flash"
+_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
 DEFAULT_THINKING_LEVEL = "low"
 DEFAULT_TIMEOUT_SECONDS = 120
 DEFAULT_LOCAL_TIMEOUT_SECONDS = 300
@@ -45,6 +48,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _TAG_HEADER_RE = re.compile(r"<<<([A-Za-z0-9_]+)>>>")
+_PARTIAL_TAG_TAIL_RE = re.compile(r"(?:<(?:<(?:<(?:[A-Za-z0-9_]+>{0,2})?)?)?)$")
 _CONTENT_CHAR_RE = re.compile(r"[A-Za-zÀ-ỹ\u3005\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF]")
 _CJK_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF]")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]")
@@ -161,10 +165,12 @@ _HTTP_SESSION: requests.Session | None = None
 _SYSTEM_INSTRUCTION_TAGGED = (
     "Bạn là dịch giả Light Novel chuyên nghiệp từ tiếng Nhật sang TIẾNG VIỆT (Japanese to Vietnamese ONLY).\n"
     "Nguyên tắc bắt buộc:\n"
-    "1. Dịch 100% sang TIẾNG VIỆT tự nhiên, giàu sắc thái văn học, đúng văn phong Light Novel.\n"
+    "1. Dịch 100% sang TIẾNG VIỆT tự nhiên, giàu sắc thái văn học, đúng nhịp văn Light Novel:\n"
+    "   - Lời dẫn truyện & nội tâm: viết trôi chảy, giàu hình ảnh, lược bỏ đại từ lặp thừa (như 'tôi/cô ấy/anh ấy') khi ngữ cảnh đã rõ, tránh câu dịch cứng kiểu word-by-word hoặc bị động máy móc.\n"
+    "   - Lời thoại nhân vật: dùng khẩu ngữ tự nhiên đúng tuổi tác, tính cách và quan hệ xưng hô.\n"
     "2. TUYỆT ĐỐI CẤM xuất chữ Hán, tiếng Trung, chữ Nhật hay từ ngoại lai/tiếng Anh xen lẫn (Vietnamese ONLY; never output Chinese Hanzi or English words).\n"
     "3. Giữ đồng nhất tuyệt đối tên nhân vật theo Hồ sơ nhân vật (Character Sheet) và Glossary; nếu tên chưa có trong Glossary thì phiên âm chuẩn Hepburn tiếng Nhật (ví dụ: ルカ → Ruka), TUYỆT ĐỐI KHÔNG tự đổi sang tên tiếng Anh (như Lucy).\n"
-    "4. Tuân thủ thống nhất 1 kiểu dấu ngoặc thoại cho toàn bài và ngữ cảnh xưng hô ngay trước đó.\n"
+    "4. Tuân thủ thống nhất 1 kiểu dấu ngoặc thoại cho toàn bài và đồng bộ mạch văn với ngữ cảnh liền trước & liền sau.\n"
     "5. Chỉ xuất mỗi thẻ <<<key>>> trên một dòng rồi đến bản dịch tiếng Việt ngay sau nó.\n\n"
     "Ví dụ đầu ra chuẩn:\n"
     "Đầu vào:\n"
@@ -176,16 +182,28 @@ _SYSTEM_INSTRUCTION_TAGGED = (
     "<<<1>>>\n"
     "「Chào buổi sáng, tiền bối!」\n"
     "<<<2>>>\n"
-    "Khi ngước nhìn lên bầu trời, ánh nắng dịu nhẹ đang chiếu rọi xuống."
+    "Ngước nhìn lên bầu trời, từng tia nắng dịu nhẹ khẽ rọi xuống."
 )
 
 _SYSTEM_INSTRUCTION_JSON = (
     "Bạn là dịch giả Light Novel chuyên nghiệp từ tiếng Nhật sang TIẾNG VIỆT (Japanese to Vietnamese ONLY).\n"
     "Nguyên tắc bắt buộc:\n"
-    "1. Dịch 100% sang TIẾNG VIỆT tự nhiên, đúng văn phong Light Novel.\n"
+    "1. Dịch 100% sang TIẾNG VIỆT tự nhiên, đúng văn phong Light Novel (lời dẫn mượt mà, lời thoại tự nhiên theo tính cách nhân vật).\n"
     "2. TUYỆT ĐỐI CẤM xuất chữ Hán, tiếng Trung, chữ Nhật hay từ ngoại lai/tiếng Anh (Vietnamese ONLY; never output Chinese Hanzi).\n"
-    "3. Tuân thủ tuyệt đối Hồ sơ nhân vật (Character Sheet) và Glossary.\n"
+    "3. Tuân thủ tuyệt đối Hồ sơ nhân vật (Character Sheet), Văn phong mẫu và Glossary.\n"
     "4. Chỉ trả về một JSON object hợp lệ ánh xạ đúng từng key đầu vào sang chuỗi bản dịch tiếng Việt."
+)
+
+_SYSTEM_INSTRUCTION_POLISH = (
+    "Bạn là biên tập viên văn học Light Novel Nhật–Việt kỳ cựu.\n"
+    "Nhiệm vụ: Nhận từng đoạn gồm `[JP]` (nguyên văn tiếng Nhật) và `[Nháp VI]` (bản dịch thô), "
+    "rồi VIẾT LẠI / CHUỐT VĂN PHONG tiếng Việt cho mượt mà, tự nhiên và khớp mạch nhau từ đầu đến cuối trang.\n"
+    "Nguyên tắc bắt buộc:\n"
+    "1. Chỉ biên tập câu chữ tiếng Việt cho trôi chảy, giàu chất văn học — tuyệt đối giữ nguyên ý nghĩa câu gốc, KHÔNG bịa thêm tình tiết, KHÔNG bỏ sót ý.\n"
+    "2. Tách biệt rõ: Lời dẫn/nội tâm gãy gọn, nhịp nhàng, bỏ đại từ lặp thừa và cấu trúc dịch cứng; Lời thoại đúng khẩu ngữ, thái độ và quy tắc xưng hô trong Character Sheet & Văn phong mẫu.\n"
+    "3. Đồng bộ 100% tên nhân vật, thuật ngữ trong Glossary và dấu ngoặc thoại suốt cả trang.\n"
+    "4. TUYỆT ĐỐI CẤM để sót chữ Hán, tiếng Trung, tiếng Nhật hoặc từ tiếng Anh vô cớ.\n"
+    "5. Xuất đúng định dạng thẻ `<<<key>>>` trên một dòng rồi đến duy nhất câu tiếng Việt đã biên tập (KHÔNG lặp lại `[JP]`, KHÔNG kèm giải thích)."
 )
 
 _SYSTEM_INSTRUCTION_GLOSSARY_EXTRACT = (
@@ -207,9 +225,26 @@ _SYSTEM_INSTRUCTION_IMAGE_TRANSLATE = (
     "1. Quan sát kỹ bức tranh minh họa Light Novel được cung cấp, đọc kỹ cả chữ viết dọc từ trên xuống dưới, phải sang trái (tategaki) lẫn chữ viết ngang.\n"
     "2. Tìm mọi chữ tiếng Nhật mang nội dung có nghĩa trong ảnh (bảng hiệu, tin nhắn, màn hình, trang sách/thư, lời thoại, chú thích, hiệu ứng nổi bật).\n"
     "3. Nếu ảnh KHÔNG có chữ tiếng Nhật cần dịch (chỉ có tranh thuần túy hoặc chữ ký/watermark trang trí nhỏ), trả về `has_text: false`, `extracted_jp: \"\"`, `caption_vi: \"\"`.\n"
-    "4. Nếu CÓ chữ, ghi nguyên văn vào `extracted_jp` và dịch 100% sang TIẾNG VIỆT tự nhiên vào `caption_vi` dưới dạng ghi chú tách biệt (ví dụ: `Bảng hiệu: \"...\" · Thoại trong tranh: 「...」`), TUYỆT ĐỐI KHÔNG để sót chữ Hán hay chữ Nhật trong `caption_vi`, giữ đúng tên trong Character Sheet & Glossary.\n"
-    "5. CHỈ trả về duy nhất một JSON object hợp lệ: "
+    "4. Nếu CÓ chữ, ghi nguyên văn vào `extracted_jp` và dịch 100% sang TIẾNG VIỆT tự nhiên vào `caption_vi` dưới dạng ghi chú tách biệt (ví dụ: `Bảng hiệu: '...' · Thoại trong tranh: 「...」`), mọi tên riêng tiếng Nhật đều phiên âm Latinh/Romaji hoặc dịch nghĩa, TUYỆT ĐỐI KHÔNG để sót chữ Hán hay chữ Nhật trong `caption_vi`, giữ đúng tên trong Character Sheet & Glossary.\n"
+    "5. CHỈ trả về duy nhất một dòng JSON object hợp lệ (không chèn dấu `\"` chưa escape hoặc xuống dòng thô bên trong giá trị chuỗi): "
     '{"has_text": true, "extracted_jp": "...", "caption_vi": "..."}'
+)
+
+_SYSTEM_INSTRUCTION_TOC_IMAGE_EXTRACT = (
+    "Bạn là trợ lý phân tích cấu trúc sách Light Novel.\n"
+    "Nhiệm vụ: Kiểm tra bức ảnh được cung cấp xem đây có phải là TRANG MỤC LỤC / DANH SÁCH CHƯƠNG của sách "
+    "(CONTENTS / 目次 / もくじ / Table of Contents / trang liệt kê các chương hay phần mở đầu–kết thúc của cuốn sách) hay không.\n"
+    "Quy tắc:\n"
+    "1. Nếu ảnh KHÔNG phải bảng mục lục / danh sách chương (chỉ là ảnh bìa, tranh nhân vật, minh họa cảnh truyện thuần túy), "
+    'trả về `{"is_toc": false, "titles": []}`.\n'
+    "2. Nếu ảnh LÀ bảng mục lục / danh sách chương:\n"
+    "   - Đặt `is_toc: true`.\n"
+    "   - Đọc kỹ theo đúng thứ tự (chú ý chữ Nhật viết dọc từ trên xuống dưới, phải sang trái hoặc cột ngang), "
+    "trích xuất ĐÚNG nguyên văn từng tên chương vào mảng `titles`.\n"
+    "   - Bỏ số trang đi kèm ở cuối mục (ví dụ `序章 4p` → `序章`, `第一章　始まり …… 12` → `第一章　始まり`).\n"
+    "   - Giữ nguyên ngôn ngữ gốc của tên chương trong ảnh.\n"
+    "3. CHỈ trả về duy nhất một JSON object hợp lệ: "
+    '{"is_toc": true, "titles": ["...", "..."]}'
 )
 
 
@@ -253,10 +288,25 @@ PROVIDERS: dict[str, ProviderSpec] = {
     ),
     "openai_compatible": ProviderSpec(
         id="openai_compatible",
-        label="Tương thích OpenAI (DeepSeek / OpenRouter / LM Studio)",
+        label="Tương thích OpenAI (DeepSeek / OpenRouter / LM Studio / Proxy)",
         env_key="CUSTOM_AI_API_KEY",
         default_model="deepseek-chat",
-        suggested_models=("deepseek-chat", "google/gemini-2.5-flash", "qwen2.5:7b"),
+        suggested_models=(
+            "deepseek-chat",
+            "gpt-5.6-luna",
+            "gpt-6-luna",
+            "gpt-5.6-terra",
+            "gpt-6.1-terra",
+            "gpt-5.6-sol",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-5.5",
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "qwen2.5:7b",
+        ),
         default_base_url="http://localhost:1234/v1",
         requires_api_key=False,
     ),
@@ -291,12 +341,28 @@ class TitleTranslationResult:
 
 def recommended_batch_limits(provider: str, model: str = "") -> tuple[int, int]:
     """Return `(max_chars, max_items)` tuned for cloud APIs vs local 4B-8B models."""
-    if "translategemma" in (model or "").lower():
+    low = (model or "").lower()
+    if "translategemma" in low:
         return 450, 1
     spec = get_provider_spec(provider)
+    if spec.id == "openai_compatible" and any(k in low for k in ("gpt-", "deepseek", "gemini", "claude")):
+        return 2000, 12
     if spec.id in ("ollama", "openai_compatible"):
         return DEFAULT_LOCAL_BATCH_MAX_CHARS, DEFAULT_LOCAL_BATCH_MAX_ITEMS
     return DEFAULT_BATCH_MAX_CHARS, DEFAULT_BATCH_MAX_ITEMS
+
+
+def recommended_polish_limits(provider: str, model: str = "") -> tuple[int, int]:
+    """Return `(max_chars, max_items)` for coherent full-page/scene style polishing."""
+    low = (model or "").lower()
+    if "translategemma" in low:
+        return 600, 2
+    spec = get_provider_spec(provider)
+    if spec.id == "openai_compatible" and any(k in low for k in ("gpt-", "deepseek", "gemini", "claude")):
+        return 3000, 15
+    if spec.id in ("ollama", "openai_compatible"):
+        return 1400, 8
+    return 3500, 20
 
 
 def _ollama_root_url(base_url: str | None) -> str:
@@ -666,14 +732,39 @@ def get_provider_spec(provider: str) -> ProviderSpec:
     return PROVIDERS[key]
 
 
-def resolve_api_key(explicit_key: str | None = None, *, provider: str = DEFAULT_PROVIDER) -> str:
-    """Load API key from explicit input, environment, or `.env` for the chosen provider."""
+def _read_dotenv_map(dotenv_path: Path | None = None) -> dict[str, str]:
+    """Read trimmed non-empty key/value pairs directly from `.env` without mutating `os.environ`."""
+    target = dotenv_path or (_PROJECT_ROOT / ".env")
+    if not target.is_file():
+        return {}
+    parsed = dotenv_values(target)
+    return {
+        str(k): str(v).strip()
+        for k, v in parsed.items()
+        if k and v is not None and str(v).strip()
+    }
+
+
+def _read_env_setting(var_name: str, *, dotenv_path: Path | None = None) -> str:
+    """Resolve a configuration value with precedence `os.environ` > live `.env` file."""
+    env_val = os.environ.get(var_name, "").strip()
+    if env_val:
+        return env_val
+    return _read_dotenv_map(dotenv_path).get(var_name, "")
+
+
+def resolve_api_key(
+    explicit_key: str | None = None,
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    dotenv_path: Path | None = None,
+) -> str:
+    """Load API key from explicit input, environment, or live `.env` for the chosen provider."""
     spec = get_provider_spec(provider)
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
 
-    load_dotenv(_PROJECT_ROOT / ".env", override=False)
-    key = os.environ.get(spec.env_key, "").strip()
+    key = _read_env_setting(spec.env_key, dotenv_path=dotenv_path)
     if not key:
         if not spec.requires_api_key:
             return ""
@@ -684,17 +775,140 @@ def resolve_api_key(explicit_key: str | None = None, *, provider: str = DEFAULT_
     return key
 
 
-def resolve_base_url(explicit_url: str | None = None, *, provider: str = DEFAULT_PROVIDER) -> str:
-    """Resolve OpenAI-compatible base URL from explicit input, `.env`, or provider default."""
+def resolve_optional_api_key(
+    explicit_key: str | None = None,
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    check_env: bool = True,
+    dotenv_path: Path | None = None,
+) -> str:
+    """Return trimmed API key if present in explicit input, env, or `.env`, or `""` without raising."""
+    spec = get_provider_spec(provider)
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    if not check_env:
+        return ""
+    return _read_env_setting(spec.env_key, dotenv_path=dotenv_path)
+
+
+def get_configured_api_keys(
+    explicit_keys: Mapping[str, str] | None = None,
+    *,
+    check_env: bool = True,
+    dotenv_path: Path | None = None,
+) -> dict[str, str]:
+    """Return `{provider_id: resolved_key}` for keyed cloud providers (`gemini`, `openai`, `openai_compatible`)."""
+    keys_map = {k: str(v or "").strip() for k, v in (explicit_keys or {}).items()}
+    return {
+        pid: resolve_optional_api_key(
+            keys_map.get(pid, ""),
+            provider=pid,
+            check_env=check_env,
+            dotenv_path=dotenv_path,
+        )
+        for pid in ("gemini", "openai", "openai_compatible")
+    }
+
+
+def select_preferred_ai_target(
+    ui_provider: str,
+    ui_model: str = "",
+    ui_base_url: str = "",
+    explicit_keys: Mapping[str, str] | None = None,
+    *,
+    prefer_api: bool = True,
+    check_env: bool = True,
+    dotenv_path: Path | None = None,
+) -> dict[str, Any]:
+    """Select active AI provider/key/model, prioritizing Cloud API when an API key is configured."""
+    available_keys = get_configured_api_keys(
+        explicit_keys,
+        check_env=check_env,
+        dotenv_path=dotenv_path,
+    )
+    chosen_spec = get_provider_spec(ui_provider)
+    resolved_ui_model = resolve_model_name(ui_model, provider=chosen_spec.id, dotenv_path=dotenv_path)
+    resolved_ui_url = resolve_base_url(ui_base_url, provider=chosen_spec.id, dotenv_path=dotenv_path)
+
+    if not prefer_api:
+        return {
+            "provider": chosen_spec.id,
+            "api_key": available_keys.get(chosen_spec.id, ""),
+            "model": resolved_ui_model,
+            "base_url": resolved_ui_url,
+            "priority_routed": False,
+            "available_keys": available_keys,
+        }
+
+    # Respect an explicitly selected Cloud API when its key is available (or custom endpoint with no key required).
+    if chosen_spec.id in ("gemini", "openai", "openai_compatible"):
+        own_key = available_keys.get(chosen_spec.id, "")
+        if own_key or not chosen_spec.requires_api_key:
+            return {
+                "provider": chosen_spec.id,
+                "api_key": own_key,
+                "model": resolved_ui_model,
+                "base_url": resolved_ui_url,
+                "priority_routed": False,
+                "available_keys": available_keys,
+            }
+
+    # When `prefer_api` is enabled and Ollama (or a keyless provider) is selected, promote to the first keyed API.
+    for api_pid in ("gemini", "openai", "openai_compatible"):
+        found_key = available_keys.get(api_pid, "")
+        if found_key:
+            api_spec = get_provider_spec(api_pid)
+            return {
+                "provider": api_spec.id,
+                "api_key": found_key,
+                "model": resolve_model_name("", provider=api_spec.id, dotenv_path=dotenv_path),
+                "base_url": resolve_base_url("", provider=api_spec.id, dotenv_path=dotenv_path),
+                "priority_routed": api_spec.id != chosen_spec.id,
+                "available_keys": available_keys,
+            }
+
+    return {
+        "provider": chosen_spec.id,
+        "api_key": available_keys.get(chosen_spec.id, ""),
+        "model": resolved_ui_model,
+        "base_url": resolved_ui_url,
+        "priority_routed": False,
+        "available_keys": available_keys,
+    }
+
+
+def resolve_base_url(
+    explicit_url: str | None = None,
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    dotenv_path: Path | None = None,
+) -> str:
+    """Resolve OpenAI-compatible base URL from explicit input, env/live `.env`, or provider default."""
     spec = get_provider_spec(provider)
     if explicit_url and explicit_url.strip():
         return explicit_url.strip().rstrip("/")
     if spec.id == "openai_compatible":
-        load_dotenv(_PROJECT_ROOT / ".env", override=False)
-        env_url = os.environ.get("CUSTOM_AI_BASE_URL", "").strip()
+        env_url = _read_env_setting("CUSTOM_AI_BASE_URL", dotenv_path=dotenv_path)
         if env_url:
             return env_url.rstrip("/")
     return spec.default_base_url.rstrip("/")
+
+
+def resolve_model_name(
+    explicit_model: str | None = None,
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    dotenv_path: Path | None = None,
+) -> str:
+    """Resolve model name from explicit input, env/live `.env` (`CUSTOM_AI_MODEL`), or provider default."""
+    spec = get_provider_spec(provider)
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+    if spec.id == "openai_compatible":
+        env_model = _read_env_setting("CUSTOM_AI_MODEL", dotenv_path=dotenv_path)
+        if env_model:
+            return env_model
+    return spec.default_model
 
 
 def _is_image_marker(text: str) -> bool:
@@ -777,15 +991,26 @@ def build_translation_prompt(
     context_pairs: Sequence[tuple[str, str]] = (),
     *,
     character_sheet: str = "",
+    style_examples: str = "",
+    scene_context: str = "",
+    lookahead_texts: Sequence[str] = (),
     quote_style: str | None = None,
     term_mode: str = DEFAULT_TERM_MODE,
+    task_mode: str = "translate",
 ) -> str:
-    """Construct a compact tagged prompt with character sheet, glossary, and recent context."""
+    """Construct a compact tagged prompt with character sheet, style examples, glossary, and surrounding context."""
     sections: list[str] = []
 
     clean_sheet = _format_character_sheet(character_sheet)
     if clean_sheet:
         sections.append(f"### Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet):\n{clean_sheet}")
+
+    clean_style = (style_examples or "").strip()
+    if clean_style:
+        sections.append(
+            "### Văn phong mẫu & Giọng văn riêng (hãy bắt chước sát nhịp ngắt câu, khẩu ngữ & xưng hô):\n"
+            + clean_style
+        )
 
     if matched_glossary:
         glossary_lines = []
@@ -809,32 +1034,49 @@ def build_translation_prompt(
         style_rules.append(
             "- Thuật ngữ: Dịch TOÀN BỘ khái niệm/từ vựng Nhật sang tiếng Việt thuần tự nhiên, TUYỆT ĐỐI KHÔNG tự đổi thành từ tiếng nước ngoài (như `siesta`, `attitude`); chỉ mở ngoặc giải thích ngắn nếu buộc giữ thuật ngữ gốc."
         )
+    style_rules.append(
+        "- Giọng văn: Lời dẫn/nội tâm viết mượt, lược chủ ngữ lặp thừa; lời thoại giữ đúng giọng điệu nhân vật."
+    )
     if style_rules:
         sections.append("### Quy tắc định dạng & thuật ngữ:\n" + "\n".join(style_rules))
+
+    clean_scene = (scene_context or "").strip()
+    if clean_scene:
+        sections.append(f"### Tóm tắt bối cảnh cảnh hiện tại:\n{clean_scene}")
 
     if context_pairs:
         ctx_lines = [f"- JP: {jp}\n  VI: {vi}" for jp, vi in context_pairs]
         sections.append("### Ngữ cảnh liền trước (tham khảo xưng hô, KHÔNG dịch lại):\n" + "\n".join(ctx_lines))
 
+    clean_lookahead = [str(t).strip() for t in lookahead_texts if str(t).strip()]
+    if clean_lookahead:
+        sections.append(
+            "### Ngữ cảnh ngay sau (CHỈ ĐỌC ĐỂ HIỂU MẠCH TRUYỆN & ĐOÁN XƯNG HÔ, KHÔNG DỊCH LẠI):\n"
+            + "\n".join(f"- JP: {t}" for t in clean_lookahead)
+        )
+
     item_blocks = [f"<<<{key}>>>\n{text}" for key, text in batch_items]
-    sections.append(
-        "### Các đoạn cần dịch sang TIẾNG VIỆT (Translate to Vietnamese ONLY; giữ đúng thẻ <<<key>>> trước mỗi đoạn, TUYỆT ĐỐI KHÔNG viết tiếng Trung hay tiếng Nhật):\n"
-        + "\n\n".join(item_blocks)
-    )
+    if task_mode == "polish":
+        sections.append(
+            "### Các đoạn cần BIÊN TẬP & CHUỐT VĂN PHONG sang tiếng Việt văn học mượt mà "
+            "(giữ đúng thẻ <<<key>>>, CHỈ xuất bản tiếng Việt đã chuốt, TUYỆT ĐỐI KHÔNG chép lại [JP] hoặc sót chữ Hán/Nhật):\n"
+            + "\n\n".join(item_blocks)
+        )
+    else:
+        sections.append(
+            "### Các đoạn cần dịch sang TIẾNG VIỆT (Translate to Vietnamese ONLY; giữ đúng thẻ <<<key>>> trước mỗi đoạn, TUYỆT ĐỐI KHÔNG viết tiếng Trung hay tiếng Nhật):\n"
+            + "\n\n".join(item_blocks)
+        )
     return "\n\n".join(sections)
 
 
 def parse_translation_json(raw_response: str, expected_keys: Sequence[str]) -> dict[str, str]:
     """Parse JSON object returned by the model and validate all expected keys exist."""
-    cleaned = _FENCE_RE.sub("", (raw_response or "").strip()).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"AI trả về JSON không hợp lệ: {exc}") from exc
-
-    if not isinstance(parsed, dict):
-        raise ValueError("AI không trả về dạng JSON object {key: translation}.")
-
+    parsed = _extract_json_dict(
+        raw_response,
+        error_label="AI trả về JSON không hợp lệ",
+        allow_truncation_repair=False,
+    )
     normalized = {str(k): ("" if v is None else str(v)).strip() for k, v in parsed.items()}
     return _validate_parsed_keys(normalized, expected_keys)
 
@@ -905,8 +1147,9 @@ class _TaggedStreamParser:
         while True:
             match = _TAG_HEADER_RE.search(self._buffer)
             if match is None:
-                # Retain any trailing partial tag (e.g. `<<<1`) across chunk boundaries.
-                partial_idx = self._buffer.rfind("<<<")
+                # Retain any trailing partial tag (even `<`, `<<`, `<<<1`, `<<<10>`) across chunk boundaries.
+                tail_match = _PARTIAL_TAG_TAIL_RE.search(self._buffer)
+                partial_idx = tail_match.start() if tail_match is not None else -1
                 if self._active_key is not None:
                     safe_end = partial_idx if partial_idx != -1 else len(self._buffer)
                     if safe_end > 0:
@@ -953,20 +1196,34 @@ class _TaggedStreamParser:
         full_text = "".join(self._raw_parts)
         parsed = parse_tagged_translations(full_text, self._expected_keys)
         for k, v in parsed.items():
-            if k not in self.results:
+            if self.results.get(k) != v:
                 self.results[k] = v
                 if self._on_item is not None:
                     self._on_item(k, v)
         return parsed
 
 
+def _extract_finish_reason_name(reason: Any) -> str:
+    """Normalize enum/string finish reasons (e.g. `FinishReason.STOP`) to uppercase name."""
+    if reason is None:
+        return ""
+    val = getattr(reason, "value", reason)
+    return str(val).strip().rsplit(".", 1)[-1].upper()
+
+
 def _raise_blocked_or_empty(response: Any) -> None:
     candidates = getattr(response, "candidates", None) or []
     if candidates:
         finish_reason = getattr(candidates[0], "finish_reason", None)
-        if finish_reason and str(finish_reason).upper() not in ("STOP", "FINISH_REASON_UNSPECIFIED", "NONE"):
+        finish_name = _extract_finish_reason_name(finish_reason)
+        if finish_name and finish_name not in ("STOP", "FINISH_REASON_UNSPECIFIED", "NONE"):
+            if finish_name in ("MAX_TOKENS", "LENGTH"):
+                raise RuntimeError(
+                    f"AI bị cắt nội dung giữa chừng (finish_reason={finish_name}). "
+                    "Hãy giảm số đoạn mỗi lần dịch hoặc thử lại."
+                )
             raise RuntimeError(
-                f"AI không trả về nội dung (finish_reason={finish_reason}). "
+                f"AI không trả về nội dung (finish_reason={finish_name}). "
                 "Nếu câu văn có từ nhạy cảm (chiến đấu/chết chóc), thử giảm số đoạn mỗi lần hoặc dịch tay đoạn đó."
             )
 
@@ -1011,6 +1268,7 @@ def _get_http_session() -> requests.Session:
 
 def _build_gemini_config(
     *,
+    model: str = DEFAULT_MODEL,
     system_instruction: str,
     thinking_level: str,
     json_mode: bool,
@@ -1045,8 +1303,14 @@ def _build_gemini_config(
         config_kwargs["response_mime_type"] = "application/json"
 
     clean_thinking = (thinking_level or "").strip().lower()
+    model_low = (model or "").strip().lower()
     if clean_thinking in THINKING_LEVELS:
-        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=clean_thinking)
+        if "gemini-2.5" in model_low:
+            if "flash" in model_low:
+                budget_map = {"minimal": 0, "low": 0, "medium": 1024, "high": 4096}
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=budget_map[clean_thinking])
+        else:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=clean_thinking)
 
     return types.GenerateContentConfig(**config_kwargs)
 
@@ -1079,6 +1343,7 @@ def _call_gemini(
         else (_SYSTEM_INSTRUCTION_JSON if json_mode else _SYSTEM_INSTRUCTION_TAGGED)
     )
     config = _build_gemini_config(
+        model=resolved_model,
         system_instruction=resolved_sys,
         thinking_level=thinking_level,
         json_mode=json_mode,
@@ -1095,6 +1360,7 @@ def _call_gemini(
         input_tokens = 0
         output_tokens = 0
         last_chunk: Any = None
+        last_finish_reason = ""
         saw_text = False
 
         for chunk in active_client.models.generate_content_stream(
@@ -1107,6 +1373,11 @@ def _call_gemini(
             if delta:
                 saw_text = True
                 stream_parser.feed(delta)
+            cands = getattr(chunk, "candidates", None) or []
+            if cands:
+                fr = _extract_finish_reason_name(getattr(cands[0], "finish_reason", None))
+                if fr:
+                    last_finish_reason = fr
             usage = getattr(chunk, "usage_metadata", None)
             if usage is not None:
                 input_tokens = int(getattr(usage, "prompt_token_count", 0) or input_tokens)
@@ -1116,6 +1387,17 @@ def _call_gemini(
             if last_chunk is not None:
                 _raise_blocked_or_empty(last_chunk)
             raise RuntimeError("AI trả về phản hồi rỗng. Vui lòng thử lại.")
+
+        if last_finish_reason and last_finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED", "NONE"):
+            if last_finish_reason in ("MAX_TOKENS", "LENGTH"):
+                raise RuntimeError(
+                    f"AI bị cắt nội dung giữa chừng (finish_reason={last_finish_reason}). "
+                    "Hãy giảm số đoạn mỗi lần dịch hoặc thử lại."
+                )
+            raise RuntimeError(
+                f"AI dừng bất thường (finish_reason={last_finish_reason}). "
+                "Nếu câu văn có từ nhạy cảm, thử giảm số đoạn hoặc dịch tay đoạn đó."
+            )
 
         parsed = stream_parser.finish()
         return parsed, input_tokens, output_tokens, resolved_model
@@ -1140,6 +1422,162 @@ def _call_gemini(
     return parsed, input_tokens, output_tokens, resolved_model
 
 
+def _decode_response_text(resp: Any) -> str:
+    """Decode HTTP response body as UTF-8 text when bytes are present, else fall back to `resp.text`."""
+    raw_bytes = getattr(resp, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        return bytes(raw_bytes).decode("utf-8", errors="replace")
+    return str(getattr(resp, "text", "") or "")
+
+
+def _merge_openai_json_objects(objects: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], bool]:
+    """Assemble a normalized OpenAI completion dict from one or more chunk/response JSON payloads."""
+    msg_parts: list[str] = []
+    delta_parts: list[str] = []
+    usage: dict[str, Any] = {}
+    finish_reason = ""
+    errors: list[Any] = []
+
+    for obj in objects:
+        if obj.get("error"):
+            errors.append(obj["error"])
+        if isinstance(obj.get("usage"), Mapping) and obj["usage"]:
+            usage = dict(obj["usage"])
+        for ch in obj.get("choices") or []:
+            if not isinstance(ch, Mapping):
+                continue
+            if ch.get("finish_reason"):
+                finish_reason = str(ch["finish_reason"])
+            msg = ch.get("message")
+            if isinstance(msg, Mapping) and msg.get("content"):
+                msg_parts.append(str(msg["content"]))
+            delta = ch.get("delta")
+            if isinstance(delta, Mapping) and delta.get("content"):
+                delta_parts.append(str(delta["content"]))
+
+    content = "".join(msg_parts) if msg_parts else "".join(delta_parts)
+    if not content and errors:
+        raise RuntimeError(errors[-1])
+    if not content:
+        last_choices = objects[-1].get("choices") if objects else None
+        if isinstance(last_choices, list) and last_choices:
+            return {"choices": last_choices, "usage": usage}, False
+        return {"choices": [], "usage": usage}, False
+    return {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason or "stop"}],
+        "usage": usage,
+    }, True
+
+
+def _parse_openai_response_payload(
+    resp: Any,
+    *,
+    spec_label: str,
+    model: str,
+    endpoint: str,
+) -> dict[str, Any]:
+    """Parse non-streaming OpenAI body, recovering concatenated JSON, NDJSON, or SSE sent by proxies."""
+    parse_exc: Exception | None = None
+    try:
+        data = resp.json()
+        if isinstance(data, Mapping):
+            if data.get("error") and not data.get("choices"):
+                raise RuntimeError(f"Lỗi API {spec_label} (model={model}): {data['error']}")
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], Mapping) and "message" not in choices[0] and "delta" in choices[0]:
+                merged, _ = _merge_openai_json_objects([data])
+                return merged
+            return dict(data)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        parse_exc = exc
+
+    raw_text = _decode_response_text(resp).lstrip("\ufeff").strip()
+    if not raw_text:
+        raise RuntimeError(
+            f"API {spec_label} trả về phản hồi rỗng không đọc được JSON (model={model} · url={endpoint})."
+        ) from parse_exc
+
+    low = raw_text.lower()
+    if "<html" in low or "<!doctype" in low:
+        status = int(getattr(resp, "status_code", 200) or 200)
+        raise RuntimeError(
+            _summarize_http_error(status, raw_text, spec_label=spec_label, model=model, endpoint=endpoint)
+        ) from parse_exc
+
+    # Recover concatenated `{...}{...}`, NDJSON lines, or SSE `data: {...}` emitted even with `stream=False`.
+    decoder = json.JSONDecoder()
+    objs: list[Mapping[str, Any]] = []
+    pos = 0
+    length = len(raw_text)
+    while pos < length:
+        while pos < length and raw_text[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        if raw_text.startswith("data:", pos):
+            pos += 5
+            while pos < length and raw_text[pos] in " \t":
+                pos += 1
+            if raw_text.startswith("[DONE]", pos):
+                pos += 6
+                continue
+            if pos < length and raw_text[pos] in "\r\n":
+                continue
+        try:
+            obj, next_pos = decoder.raw_decode(raw_text, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, Mapping):
+            objs.append(obj)
+        pos = next_pos
+
+    trailing_unparsed = pos < length
+    if objs:
+        try:
+            merged, has_content = _merge_openai_json_objects(objs)
+        except RuntimeError as err_exc:
+            raise RuntimeError(f"Lỗi API {spec_label} (model={model}): {err_exc}") from err_exc
+        if has_content or (merged.get("choices") and not trailing_unparsed):
+            return merged
+
+    snippet = re.sub(r"\s+", " ", raw_text)[:320]
+    detail = f": {parse_exc}" if parse_exc is not None else ""
+    raise RuntimeError(
+        f"API {spec_label} trả về phản hồi không đúng chuẩn JSON{detail} (model={model} · url={endpoint} · nội dung: {snippet!r})."
+    ) from parse_exc
+
+
+def _normalize_openai_endpoint(resolved_url: str, *, provider: str) -> str:
+    """Build `/chat/completions` URL cleanly, handling missing `/v1` or already-suffixed endpoints."""
+    clean = resolved_url.strip().rstrip("/")
+    if clean.endswith(("/chat/completions", "/responses")):
+        return clean
+    if provider == "openai_compatible":
+        parsed = urlparse(clean)
+        if not parsed.path.strip("/"):
+            return f"{clean}/v1/chat/completions"
+    return f"{clean}/chat/completions"
+
+
+def _summarize_http_error(status_code: int, raw_text: str, *, spec_label: str, model: str, endpoint: str) -> str:
+    """Format concise HTTP errors, stripping Cloudflare/nginx HTML boilerplate."""
+    text = (raw_text or "").strip()
+    low = text.lower()
+    if "<html" in low or "<!doctype" in low:
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else f"HTTP {status_code} HTML error"
+        extra = ""
+        if status_code in (502, 503, 504, 520, 521, 522, 524):
+            extra = (
+                " (Server proxy đang lỗi kết nối nguồn hoặc Base URL / Model trong .env chưa khớp — "
+                "hãy kiểm tra lại CUSTOM_AI_BASE_URL, CUSTOM_AI_MODEL và mục Cấu hình 60s trên portal.)"
+            )
+        return f"Lỗi API {spec_label} (HTTP {status_code} · model={model} · url={endpoint}): {title}{extra}"
+    return f"Lỗi API {spec_label} (HTTP {status_code} · model={model}): {text[:400]}"
+
+
 def _call_openai_compatible(
     prompt: str,
     expected_keys: Sequence[str],
@@ -1157,18 +1595,20 @@ def _call_openai_compatible(
     image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str]:
     spec = get_provider_spec(provider)
-    resolved_model = (model or "").strip() or spec.default_model
+    resolved_model = resolve_model_name(model, provider=provider)
     resolved_url = resolve_base_url(base_url, provider=provider)
     if not resolved_url:
         raise RuntimeError(f"Chưa có Base URL cho {spec.label}.")
 
     resolved_key = resolve_api_key(api_key, provider=provider)
-    headers = {"Content-Type": "application/json"}
+    endpoint = _normalize_openai_endpoint(resolved_url, provider=spec.id)
+    use_stream = bool(stream and not json_mode)
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json" if use_stream else "application/json",
+    }
     if resolved_key:
         headers["Authorization"] = f"Bearer {resolved_key}"
-
-    endpoint = f"{resolved_url}/chat/completions"
-    use_stream = bool(stream and not json_mode)
     resolved_sys = (
         system_instruction
         if system_instruction is not None
@@ -1219,14 +1659,22 @@ def _call_openai_compatible(
         raise RuntimeError(f"Không kết nối được tới {spec.label} ({endpoint}): {exc}.{hint}") from exc
 
     if resp.status_code >= 400:
-        detail = (getattr(resp, "text", "") or "").strip()[:400]
-        raise RuntimeError(f"Lỗi API {spec.label} (HTTP {resp.status_code}): {detail}")
+        raise RuntimeError(
+            _summarize_http_error(
+                resp.status_code,
+                getattr(resp, "text", "") or "",
+                spec_label=spec.label,
+                model=resolved_model,
+                endpoint=endpoint,
+            )
+        )
 
     if use_stream and hasattr(resp, "iter_lines"):
         stream_parser = _TaggedStreamParser(expected_keys, on_item=on_item)
         input_tokens = 0
         output_tokens = 0
         saw_text = False
+        saw_done = False
         finish_reason = ""
 
         for raw_line in _iter_utf8_lines(resp):
@@ -1237,11 +1685,15 @@ def _call_openai_compatible(
                 continue
             payload_str = line[5:].strip()
             if payload_str == "[DONE]":
+                saw_done = True
                 break
             try:
                 chunk_data = json.loads(payload_str)
             except json.JSONDecodeError:
                 continue
+
+            if chunk_data.get("error"):
+                raise RuntimeError(f"Lỗi API {spec.label}: {chunk_data['error']}")
 
             usage = chunk_data.get("usage") or {}
             if usage:
@@ -1264,10 +1716,26 @@ def _call_openai_compatible(
                 f"API {spec.label} trả về nội dung rỗng (finish_reason={finish_reason or 'unknown'})."
             )
 
+        finish_upper = finish_reason.strip().upper()
+        if finish_upper in ("LENGTH", "MAX_TOKENS", "CONTENT_FILTER"):
+            raise RuntimeError(
+                f"API {spec.label} dừng giữa chừng (finish_reason={finish_reason} · model={resolved_model}). "
+                "Hãy thử lại hoặc giảm số đoạn mỗi lần dịch."
+            )
+        if not saw_done and not finish_upper:
+            raise RuntimeError(
+                f"Kết nối stream từ {spec.label} bị ngắt giữa chừng (chưa nhận [DONE]). Vui lòng thử lại."
+            )
+
         parsed = stream_parser.finish()
         return parsed, input_tokens, output_tokens, resolved_model
 
-    data = resp.json()
+    data = _parse_openai_response_payload(
+        resp,
+        spec_label=spec.label,
+        model=resolved_model,
+        endpoint=endpoint,
+    )
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"API {spec.label} không trả về lựa chọn (choices rỗng).")
@@ -1278,6 +1746,12 @@ def _call_openai_compatible(
     if not content:
         reason = first.get("finish_reason") or "unknown"
         raise RuntimeError(f"API {spec.label} trả về nội dung rỗng (finish_reason={reason}).")
+    non_stream_reason = str(first.get("finish_reason") or "").strip()
+    if non_stream_reason.upper() in ("LENGTH", "MAX_TOKENS"):
+        raise RuntimeError(
+            f"API {spec.label} bị cắt nội dung giữa chừng (finish_reason={non_stream_reason} · model={resolved_model}). "
+            "Hãy thử lại hoặc giảm số đoạn mỗi lần dịch."
+        )
 
     parsed = _parse_tagged_or_json(
         content,
@@ -1366,15 +1840,19 @@ def _call_ollama_native(
             user_msg,
         ]
 
+    options: dict[str, Any] = {
+        "num_ctx": 8192,
+        "temperature": 0.2,
+        "repeat_penalty": 1.08,
+    }
+    if image_data is not None:
+        options["num_predict"] = 1024
+
     body: dict[str, Any] = {
         "model": resolved_model,
         "messages": messages,
         "stream": use_stream,
-        "options": {
-            "num_ctx": 8192,
-            "temperature": 0.2,
-            "repeat_penalty": 1.08,
-        },
+        "options": options,
     }
     if json_mode:
         body["format"] = "json"
@@ -1420,6 +1898,7 @@ def _call_ollama_native(
         input_tokens = 0
         output_tokens = 0
         saw_text = False
+        saw_done = False
         done_reason = ""
 
         for raw_line in _iter_utf8_lines(resp):
@@ -1429,6 +1908,7 @@ def _call_ollama_native(
             if line.startswith("data:"):
                 line = line[5:].strip()
             if line == "[DONE]":
+                saw_done = True
                 break
             try:
                 chunk_data = json.loads(line)
@@ -1451,12 +1931,25 @@ def _call_ollama_native(
                 input_tokens = int(chunk_data.get("prompt_eval_count") or 0)
             if chunk_data.get("eval_count") is not None:
                 output_tokens = int(chunk_data.get("eval_count") or 0)
+            if chunk_data.get("done"):
+                saw_done = True
             if chunk_data.get("done_reason"):
                 done_reason = str(chunk_data["done_reason"])
 
         if not saw_text:
             raise RuntimeError(
                 f"API Ollama trả về nội dung rỗng (done_reason={done_reason or 'unknown'})."
+            )
+
+        done_upper = done_reason.strip().upper()
+        if done_upper == "LENGTH":
+            raise RuntimeError(
+                f"Ollama ({resolved_model}) bị cắt giữa chừng do hết giới hạn độ dài (done_reason=length). "
+                "Hãy giảm số đoạn mỗi lần dịch."
+            )
+        if not saw_done and not done_upper:
+            raise RuntimeError(
+                f"Kết nối stream từ Ollama ({resolved_model}) bị ngắt giữa chừng. Vui lòng thử lại."
             )
 
         if raw_text_mode:
@@ -1500,9 +1993,27 @@ def _call_ollama_native(
 
 
 def _is_transient_error(exc: Exception) -> bool:
-    """Return True for transient server/timeout errors worth retrying once."""
+    """Return True for transient server/timeout/gateway/stream-drop errors worth retrying once."""
     msg = str(exc).upper()
-    return any(code in msg for code in ("504", "DEADLINE_EXCEEDED", "503", "UNAVAILABLE", "TIMED OUT", "TIMEOUT"))
+    return any(
+        code in msg
+        for code in (
+            "502",
+            "BAD GATEWAY",
+            "504",
+            "DEADLINE_EXCEEDED",
+            "503",
+            "UNAVAILABLE",
+            "520",
+            "521",
+            "522",
+            "524",
+            "TIMED OUT",
+            "TIMEOUT",
+            "READTIMEOUT",
+            "BỊ NGẮT GIỮA CHỪNG",
+        )
+    )
 
 
 def _call_provider(
@@ -1524,9 +2035,10 @@ def _call_provider(
     system_instruction: str | None = None,
     image_data: tuple[bytes, str] | None = None,
 ) -> tuple[dict[str, str], int, int, str, str]:
-    """Dispatch translation call to the selected provider with one transient retry."""
+    """Dispatch translation call to the selected provider with transient retry & Gemini model fallback."""
     spec = get_provider_spec(provider)
-    chosen_model = (model or "").strip() or spec.default_model
+    chosen_model = resolve_model_name(model, provider=spec.id)
+    active_model = chosen_model
     resolved_timeout = (
         timeout_seconds
         if timeout_seconds is not None
@@ -1541,15 +2053,20 @@ def _call_provider(
             on_item(k, v)
 
     for attempt in range(2):
+        attempt_timeout = (
+            min(resolved_timeout, 60)
+            if (spec.id == "gemini" and image_data is not None and attempt == 0 and active_model != _GEMINI_FALLBACK_MODEL)
+            else resolved_timeout
+        )
         try:
             if spec.id == "gemini":
                 parsed, in_tok, out_tok, used_model = _call_gemini(
                     prompt,
                     expected_keys,
                     api_key=api_key,
-                    model=chosen_model,
+                    model=active_model,
                     thinking_level=thinking_level,
-                    timeout_seconds=resolved_timeout,
+                    timeout_seconds=attempt_timeout,
                     json_mode=json_mode,
                     stream=stream,
                     on_item=tracked_on_item if on_item is not None else None,
@@ -1564,9 +2081,9 @@ def _call_provider(
                     prompt,
                     expected_keys,
                     api_key=api_key,
-                    model=chosen_model,
+                    model=active_model,
                     base_url=base_url,
-                    timeout_seconds=resolved_timeout,
+                    timeout_seconds=attempt_timeout,
                     json_mode=json_mode,
                     raw_text_mode=raw_text_mode,
                     stream=stream,
@@ -1582,9 +2099,9 @@ def _call_provider(
                 expected_keys,
                 provider=spec.id,
                 api_key=api_key,
-                model=chosen_model,
+                model=active_model,
                 base_url=base_url,
-                timeout_seconds=resolved_timeout,
+                timeout_seconds=attempt_timeout,
                 json_mode=json_mode,
                 stream=stream,
                 on_item=tracked_on_item if on_item is not None else None,
@@ -1595,11 +2112,38 @@ def _call_provider(
             return parsed, in_tok, out_tok, used_model, spec.id
         except Exception as exc:
             if attempt == 0 and emitted_count == 0 and _is_transient_error(exc):
-                time.sleep(1.0)
+                if spec.id == "gemini" and active_model != _GEMINI_FALLBACK_MODEL:
+                    active_model = _GEMINI_FALLBACK_MODEL
+                else:
+                    time.sleep(1.0)
                 continue
             raise
 
     raise RuntimeError("Unreachable")
+
+
+_COMMON_LN_HEADING_VI: dict[str, str] = {
+    "口絵": "Minh họa màu",
+    "目次": "Mục lục",
+    "もくじ": "Mục lục",
+    "口絵・目次": "Minh họa màu · Mục lục",
+    "口絵/目次": "Minh họa màu / Mục lục",
+    "扉絵": "Tranh đầu sách",
+    "カバー": "Bìa sách",
+    "表紙": "Bìa sách",
+    "奥付": "Trang bản quyền",
+    "プロローグ": "Mở đầu",
+    "エピローグ": "Kết thúc",
+    "あとがき": "Lời bạt",
+    "序章": "Chương mở đầu",
+    "終章": "Chương kết",
+}
+
+
+def _lookup_common_ln_heading(raw_title: str) -> str:
+    """Return standard Vietnamese title for boilerplate LN front/back-matter headings if matched."""
+    norm = re.sub(r"\s+", "", (raw_title or "").strip())
+    return _COMMON_LN_HEADING_VI.get(norm, "")
 
 
 def translate_titles_batch(
@@ -1643,8 +2187,8 @@ def translate_titles_batch(
 
     payload = {k: t for k, t in cleaned_items}
     sections.append(
-        "### Dịch các tiêu đề sách / tên chương Light Novel sau sang tiếng Việt thật tự nhiên, súc tích "
-        "(giữ đúng đánh số chương nếu có, trả về JSON object với cùng các key):\n"
+        "### Dịch các tiêu đề sách / tên chương Light Novel sau sang 100% TIẾNG VIỆT thật tự nhiên, súc tích "
+        "(TUYỆT ĐỐI không giữ chữ Hán/Trung/Nhật; vd 口絵・目次 => Minh họa màu · Mục lục, giữ đúng đánh số chương nếu có, trả về JSON object với cùng các key):\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
     )
     prompt = "\n\n".join(sections)
@@ -1662,8 +2206,58 @@ def translate_titles_batch(
         client=client,
         http_post=http_post,
     )
+    resolved: dict[str, str] = {}
+    retry_payload: dict[str, str] = {}
+    for k, src in cleaned_items:
+        cand = _strip_source_echo(parsed.get(k, ""), src)
+        if not cand or _has_cjk_leak(cand):
+            retry_payload[k] = src
+        else:
+            resolved[k] = cand
+
+    if retry_payload:
+        retry_prompt = (
+            (sections[0] + "\n\n" if sections else "")
+            + "### SỬA LỖI BẮT BUỘC:\n"
+            + "Các tiêu đề sau trước đó bị lẫn chữ Hán/Nhật hoặc bị lặp nguyên văn. "
+            + "Hãy dịch 100% sang TIẾNG VIỆT thuần túy (ví dụ 口絵・目次 => Minh họa màu · Mục lục, 序章 => Chương mở đầu), trả về JSON object:\n"
+            + json.dumps(retry_payload, ensure_ascii=False, indent=2)
+        )
+        try:
+            r_parsed, r_in, r_out, _, _ = _call_provider(
+                retry_prompt,
+                list(retry_payload.keys()),
+                provider=spec.id,
+                api_key=api_key,
+                model=used_model,
+                base_url=base_url,
+                thinking_level=thinking_level,
+                json_mode=True,
+                stream=False,
+                client=client,
+                http_post=http_post,
+            )
+            in_tok += r_in
+            out_tok += r_out
+        except Exception:
+            r_parsed = {}
+
+        for k, src in retry_payload.items():
+            cand = _strip_source_echo(r_parsed.get(k, ""), src)
+            if cand and not _has_cjk_leak(cand):
+                resolved[k] = cand
+                continue
+            fallback = _lookup_common_ln_heading(src)
+            if fallback:
+                resolved[k] = fallback
+                continue
+            raise ValueError(
+                "AI đã trả về tiêu đề bằng tiếng Trung/tiếng Nhật thay vì tiếng Việt. "
+                "Hãy thử lại hoặc chọn AI khác (vd Google Gemini)."
+            )
+
     return TitleTranslationResult(
-        translations=parsed,
+        translations=resolved,
         matched_glossary_count=len(matched_glossary),
         input_tokens=in_tok,
         output_tokens=out_tok,
@@ -1672,13 +2266,288 @@ def translate_titles_batch(
     )
 
 
+def _strip_polish_labels(text: str) -> str:
+    """Remove accidental `[Nháp VI]:` / `[VI]:` / `[JP]: ...` echo prefixes emitted during polishing."""
+    out = (text or "").strip()
+    lines = out.splitlines()
+    if len(lines) >= 2 and re.match(r"^\[JP\]\s*[:：]", lines[0].strip(), re.IGNORECASE):
+        lines = lines[1:]
+        out = "\n".join(lines).strip()
+    out = re.sub(
+        r"^\[(?:Nháp\s*VI|Bản\s*nháp(?:\s*hiện\s*tại)?|Bản\s*(?:sửa|chuốt|dịch)|VI)\]\s*[:：]\s*",
+        "",
+        out,
+        flags=re.IGNORECASE,
+    ).strip()
+    return out
+
+
+def _execute_tagged_paragraph_batch(
+    batch_items: Sequence[tuple[str, str]],
+    key_to_id: Mapping[str, int],
+    key_to_source: Mapping[str, str],
+    key_to_label: Mapping[str, str],
+    *,
+    matched_glossary: Sequence[Mapping[str, Any]],
+    context_pairs: Sequence[tuple[str, str]],
+    lookahead_texts: Sequence[str],
+    character_sheet: str,
+    style_examples: str,
+    scene_context: str,
+    quote_style: str | None,
+    term_mode: str,
+    provider_id: str,
+    api_key: str | None,
+    chosen_model: str,
+    base_url: str | None,
+    thinking_level: str,
+    stream: bool,
+    on_paragraph: Callable[[int, str], None] | None,
+    on_chapter_title: Callable[[str], None] | None,
+    client: Any | None,
+    http_post: Callable[..., Any] | None,
+    task_mode: str,
+    system_instruction: str | None,
+    initial_translations: Mapping[int, str],
+    clean_title: str = "",
+) -> tuple[dict[int, str], int, int, str, str, str | None]:
+    """Shared streaming, leak-detection, single-item retry, and quote-normalization pipeline."""
+    use_translategemma_raw = (
+        task_mode == "translate"
+        and provider_id == "ollama"
+        and _is_translategemma_model(chosen_model)
+        and len(batch_items) == 1
+    )
+    if use_translategemma_raw:
+        prompt = _build_translategemma_prompt(batch_items[0][1])
+    else:
+        prompt = build_translation_prompt(
+            batch_items,
+            matched_glossary,
+            context_pairs,
+            character_sheet=character_sheet,
+            style_examples=style_examples,
+            scene_context=scene_context,
+            lookahead_texts=lookahead_texts,
+            quote_style=quote_style,
+            term_mode=term_mode,
+            task_mode=task_mode,
+        )
+
+    def _clean_item(key: str, text: str) -> str:
+        raw_src = key_to_source.get(key, "")
+        prepared = _strip_polish_labels(text) if task_mode == "polish" else text
+        cleaned = _strip_source_echo(prepared, raw_src)
+        if cleaned and quote_style in QUOTE_STYLES:
+            cleaned = normalize_dialogue_quotes(cleaned, raw_src, quote_style=quote_style)
+        return cleaned
+
+    def _foreign_leaks_for(key: str, cleaned: str) -> list[str]:
+        return find_foreign_word_leaks(
+            cleaned,
+            key_to_source.get(key, ""),
+            matched_glossary,
+            character_sheet + "\n" + (style_examples or ""),
+            ignore_capitalized=True,
+        )
+
+    emitted_keys: set[str] = set()
+
+    def handle_stream_item(key: str, text: str) -> None:
+        cleaned = _clean_item(key, text)
+        if not cleaned or _has_cjk_leak(cleaned) or _foreign_leaks_for(key, cleaned):
+            return
+        emitted_keys.add(key)
+        if key == CHAPTER_TITLE_KEY:
+            if on_chapter_title is not None:
+                on_chapter_title(cleaned)
+        elif key in key_to_id and on_paragraph is not None:
+            on_paragraph(key_to_id[key], cleaned)
+
+    parsed, input_tokens, output_tokens, used_model, used_provider = _call_provider(
+        prompt,
+        [k for k, _ in batch_items],
+        provider=provider_id,
+        api_key=api_key,
+        model=chosen_model,
+        base_url=base_url,
+        thinking_level=thinking_level,
+        json_mode=False,
+        raw_text_mode=use_translategemma_raw,
+        stream=stream,
+        on_item=handle_stream_item,
+        client=client,
+        http_post=http_post,
+        system_instruction=system_instruction,
+    )
+
+    translations = dict(initial_translations)
+    resolved_by_key: dict[str, str] = {}
+    resolved_title = ""
+    repair_items: list[tuple[str, str, str]] = []
+    item_payload_by_key = {k: v for k, v in batch_items}
+
+    if clean_title:
+        cleaned_title_first = _clean_item(CHAPTER_TITLE_KEY, parsed.get(CHAPTER_TITLE_KEY, ""))
+        if not cleaned_title_first:
+            repair_items.append((CHAPTER_TITLE_KEY, clean_title, "tiêu đề chương bị lặp lại nguyên văn tiếng Nhật"))
+        elif _has_cjk_leak(cleaned_title_first):
+            repair_items.append((CHAPTER_TITLE_KEY, clean_title, "tiêu đề chương bị lẫn chữ Hán/tiếng Trung/tiếng Nhật"))
+        else:
+            resolved_title = cleaned_title_first
+
+    for key in key_to_id:
+        cleaned = _clean_item(key, parsed[key])
+        if not cleaned:
+            repair_items.append((key, item_payload_by_key[key], "bị lặp lại nguyên văn tiếng Nhật"))
+        elif _has_cjk_leak(cleaned):
+            repair_items.append((key, item_payload_by_key[key], "bị lẫn chữ Hán/tiếng Trung/tiếng Nhật"))
+        else:
+            leaks = _foreign_leaks_for(key, cleaned)
+            if leaks and key not in emitted_keys:
+                repair_items.append((key, item_payload_by_key[key], f"sót từ tiếng nước ngoài ({', '.join(leaks)})"))
+            else:
+                resolved_by_key[key] = cleaned
+
+    if repair_items:
+        for key, item_payload, reason in repair_items:
+            use_retry_raw = task_mode == "translate" and provider_id == "ollama" and _is_translategemma_model(chosen_model)
+            if use_retry_raw:
+                retry_prompt = _build_translategemma_prompt(item_payload)
+            else:
+                extra_hint = (
+                    " (Với tiêu đề phần sách như 口絵・目次 hãy dịch là 'Minh họa màu · Mục lục', 序章 là 'Chương mở đầu'.)"
+                    if key == CHAPTER_TITLE_KEY
+                    else ""
+                )
+                retry_prompt = build_translation_prompt(
+                    [(key, item_payload)],
+                    matched_glossary,
+                    context_pairs,
+                    character_sheet=character_sheet,
+                    style_examples=style_examples,
+                    scene_context=scene_context,
+                    lookahead_texts=lookahead_texts,
+                    quote_style=quote_style,
+                    term_mode=term_mode,
+                    task_mode=task_mode,
+                ) + (
+                    "\n\n### CẢNH BÁO SỬA LỖI BẮT BUỘC:\n"
+                    f"Lần xử lý trước mục {key} gặp lỗi ({reason}). "
+                    "Hãy viết lại mục này 100% bằng TIẾNG VIỆT tự nhiên (cấm chữ Hán/Trung, cấm chép lại tiếng Nhật, cấm dùng từ ngoại lai chưa dịch)."
+                    + extra_hint
+                )
+            try:
+                retry_parsed, r_in, r_out, _, _ = _call_provider(
+                    retry_prompt,
+                    [key],
+                    provider=provider_id,
+                    api_key=api_key,
+                    model=chosen_model,
+                    base_url=base_url,
+                    thinking_level=thinking_level,
+                    json_mode=False,
+                    raw_text_mode=use_retry_raw,
+                    stream=False,
+                    client=client,
+                    http_post=http_post,
+                    system_instruction=system_instruction,
+                )
+                input_tokens += r_in
+                output_tokens += r_out
+            except Exception:
+                retry_parsed = {}
+
+            candidate = _clean_item(key, retry_parsed[key]) if key in retry_parsed else ""
+            if key == CHAPTER_TITLE_KEY:
+                if candidate and not _has_cjk_leak(candidate):
+                    resolved_title = candidate
+                    if on_chapter_title is not None and key not in emitted_keys:
+                        on_chapter_title(candidate)
+                else:
+                    fallback_title = _lookup_common_ln_heading(clean_title)
+                    if fallback_title:
+                        resolved_title = fallback_title
+                        if on_chapter_title is not None and key not in emitted_keys:
+                            on_chapter_title(fallback_title)
+                    else:
+                        resolved_title = _clean_item(key, parsed.get(key, ""))
+                continue
+
+            if candidate and not _has_cjk_leak(candidate):
+                resolved_by_key[key] = candidate
+                if on_paragraph is not None and key not in emitted_keys:
+                    on_paragraph(key_to_id[key], candidate)
+            elif "ngoại lai" in reason:
+                fallback_text = _clean_item(key, parsed[key])
+                resolved_by_key[key] = fallback_text
+                if on_paragraph is not None and key not in emitted_keys:
+                    on_paragraph(key_to_id[key], fallback_text)
+            else:
+                resolved_by_key[key] = _clean_item(key, parsed[key])
+
+    empty_echo_keys: list[str] = []
+    non_vi_keys: list[str] = []
+    for key, para_id in key_to_id.items():
+        final_text = resolved_by_key[key]
+        if not final_text:
+            empty_echo_keys.append(key_to_label[key])
+        elif _has_cjk_leak(final_text):
+            non_vi_keys.append(key_to_label[key])
+        else:
+            translations[para_id] = final_text
+
+    if empty_echo_keys:
+        raise ValueError(
+            "AI chỉ lặp lại nguyên văn tiếng Nhật mà không dịch sang tiếng Việt "
+            f"(đoạn: {', '.join(empty_echo_keys)}). Hãy thử lại hoặc chọn model khác."
+        )
+    if non_vi_keys:
+        raise ValueError(
+            "AI đã trả về chữ Hán/tiếng Trung/tiếng Nhật thay vì tiếng Việt "
+            f"(đoạn: {', '.join(non_vi_keys)}). Hãy thử lại cụm này hoặc đổi model khác."
+        )
+
+    cleaned_title_vi: str | None = None
+    if clean_title:
+        if not resolved_title:
+            raise ValueError("AI chỉ lặp lại nguyên văn tiêu đề chương tiếng Nhật mà không dịch sang tiếng Việt.")
+        if _has_cjk_leak(resolved_title):
+            raise ValueError("AI đã trả về tiêu đề chương bằng tiếng Trung/tiếng Nhật thay vì tiếng Việt.")
+        cleaned_title_vi = resolved_title
+
+    return translations, input_tokens, output_tokens, used_model, used_provider, cleaned_title_vi
+
+
+def _extract_surrounding_context(
+    context_paragraphs: Sequence[Mapping[str, Any]],
+    lookahead_paragraphs: Sequence[Mapping[str, Any]],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    context_pairs = [
+        (str(c["raw_text"]).strip(), str(c["translated_text"]).strip())
+        for c in context_paragraphs
+        if str(c.get("translated_text", "")).strip()
+        and not is_passthru_line(str(c["raw_text"]))
+        and not _has_cjk_leak(str(c["translated_text"]))
+    ][-5:]
+    lookahead_texts = [
+        str(p.get("raw_text", "")).strip()
+        for p in lookahead_paragraphs
+        if str(p.get("raw_text", "")).strip() and not is_passthru_line(str(p.get("raw_text", "")))
+    ][:3]
+    return context_pairs, lookahead_texts
+
+
 def translate_paragraphs_batch(
     paragraphs: Sequence[Mapping[str, Any]],
     glossary_terms: Sequence[Mapping[str, Any]],
     *,
     context_paragraphs: Sequence[Mapping[str, Any]] = (),
+    lookahead_paragraphs: Sequence[Mapping[str, Any]] = (),
     chapter_title_jp: str | None = None,
     character_sheet: str = "",
+    style_examples: str = "",
+    scene_context: str = "",
     translation_memory: Mapping[str, str] | None = None,
     quote_style: str | None = None,
     term_mode: str = DEFAULT_TERM_MODE,
@@ -1693,7 +2562,7 @@ def translate_paragraphs_batch(
     client: Any | None = None,
     http_post: Callable[..., Any] | None = None,
 ) -> TranslationResult:
-    """Draft Vietnamese translations using local pre-filter, character sheet, and streaming."""
+    """Draft Vietnamese translations using local pre-filter, character sheet, style examples, lookahead, and streaming."""
     spec = get_provider_spec(provider)
     chosen_model = (model or "").strip() or spec.default_model
     clean_title = (chapter_title_jp or "").strip()
@@ -1728,18 +2597,11 @@ def translate_paragraphs_batch(
             local_reused_count=local_reused_count,
         )
 
-    texts_for_glossary = [str(p["raw_text"]) for p in translatable]
+    context_pairs, lookahead_texts = _extract_surrounding_context(context_paragraphs, lookahead_paragraphs)
+    texts_for_glossary = [str(p["raw_text"]) for p in translatable] + list(lookahead_texts)
     if clean_title:
         texts_for_glossary.append(clean_title)
     matched_glossary = find_terms_in_batch(texts_for_glossary, glossary_terms)
-
-    context_pairs = [
-        (str(c["raw_text"]).strip(), str(c["translated_text"]).strip())
-        for c in context_paragraphs
-        if str(c.get("translated_text", "")).strip()
-        and not is_passthru_line(str(c["raw_text"]))
-        and not _has_cjk_leak(str(c["translated_text"]))
-    ][-3:]
 
     key_to_id: dict[str, int] = {}
     key_to_source: dict[str, str] = {}
@@ -1757,167 +2619,34 @@ def translate_paragraphs_batch(
         key_to_label[key] = f"#{p['para_order']}" if p.get("para_order") is not None else key
         batch_items.append((key, raw_src))
 
-    use_translategemma_raw = (
-        spec.id == "ollama"
-        and _is_translategemma_model(chosen_model)
-        and len(batch_items) == 1
-    )
-    if use_translategemma_raw:
-        prompt = _build_translategemma_prompt(batch_items[0][1])
-    else:
-        prompt = build_translation_prompt(
-            batch_items,
-            matched_glossary,
-            context_pairs,
-            character_sheet=character_sheet,
-            quote_style=quote_style,
-            term_mode=term_mode,
-        )
-
-    def _clean_item(key: str, text: str) -> str:
-        raw_src = key_to_source.get(key, "")
-        cleaned = _strip_source_echo(text, raw_src)
-        if cleaned and quote_style in QUOTE_STYLES:
-            cleaned = normalize_dialogue_quotes(cleaned, raw_src, quote_style=quote_style)
-        return cleaned
-
-    def _foreign_leaks_for(key: str, cleaned: str) -> list[str]:
-        return find_foreign_word_leaks(
-            cleaned,
-            key_to_source.get(key, ""),
-            matched_glossary,
-            character_sheet,
-            ignore_capitalized=True,
-        )
-
-    emitted_keys: set[str] = set()
-
-    def handle_stream_item(key: str, text: str) -> None:
-        cleaned = _clean_item(key, text)
-        if not cleaned or _has_cjk_leak(cleaned) or _foreign_leaks_for(key, cleaned):
-            return
-        emitted_keys.add(key)
-        if key == CHAPTER_TITLE_KEY:
-            if on_chapter_title is not None:
-                on_chapter_title(cleaned)
-        elif key in key_to_id and on_paragraph is not None:
-            on_paragraph(key_to_id[key], cleaned)
-
-    parsed, input_tokens, output_tokens, used_model, used_provider = _call_provider(
-        prompt,
-        [k for k, _ in batch_items],
-        provider=spec.id,
+    translations, input_tokens, output_tokens, used_model, used_provider, cleaned_title_vi = _execute_tagged_paragraph_batch(
+        batch_items,
+        key_to_id,
+        key_to_source,
+        key_to_label,
+        matched_glossary=matched_glossary,
+        context_pairs=context_pairs,
+        lookahead_texts=lookahead_texts,
+        character_sheet=character_sheet,
+        style_examples=style_examples,
+        scene_context=scene_context,
+        quote_style=quote_style,
+        term_mode=term_mode,
+        provider_id=spec.id,
         api_key=api_key,
-        model=chosen_model,
+        chosen_model=chosen_model,
         base_url=base_url,
         thinking_level=thinking_level,
-        json_mode=False,
-        raw_text_mode=use_translategemma_raw,
         stream=stream,
-        on_item=handle_stream_item,
+        on_paragraph=on_paragraph,
+        on_chapter_title=on_chapter_title,
         client=client,
         http_post=http_post,
+        task_mode="translate",
+        system_instruction=None,
+        initial_translations=local_resolved,
+        clean_title=clean_title,
     )
-
-    translations = dict(local_resolved)
-    resolved_by_key: dict[str, str] = {}
-    repair_items: list[tuple[str, str, str]] = []
-
-    for key in key_to_id:
-        cleaned = _clean_item(key, parsed[key])
-        if not cleaned:
-            repair_items.append((key, key_to_source[key], "bị lặp lại nguyên văn tiếng Nhật"))
-        elif _has_cjk_leak(cleaned):
-            repair_items.append((key, key_to_source[key], "bị lẫn chữ Hán/tiếng Trung/tiếng Nhật"))
-        else:
-            leaks = _foreign_leaks_for(key, cleaned)
-            if leaks and key not in emitted_keys:
-                repair_items.append((key, key_to_source[key], f"sót từ tiếng nước ngoài ({', '.join(leaks)})"))
-            else:
-                resolved_by_key[key] = cleaned
-
-    # Auto-retry leaked items one by one so a single stubborn line never drags down other lines.
-    if repair_items:
-        for key, raw_src, reason in repair_items:
-            use_retry_raw = spec.id == "ollama" and _is_translategemma_model(chosen_model)
-            if use_retry_raw:
-                retry_prompt = _build_translategemma_prompt(raw_src)
-            else:
-                retry_prompt = build_translation_prompt(
-                    [(key, raw_src)],
-                    matched_glossary,
-                    context_pairs,
-                    character_sheet=character_sheet,
-                    quote_style=quote_style,
-                    term_mode=term_mode,
-                ) + (
-                    "\n\n### CẢNH BÁO SỬA LỖI BẮT BUỘC:\n"
-                    f"Lần dịch trước đoạn {key} gặp lỗi ({reason}). "
-                    "Hãy dịch lại câu này 100% sang TIẾNG VIỆT tự nhiên (cấm chữ Hán/Trung, cấm chép lại tiếng Nhật, cấm dùng từ ngoại lai chưa dịch)."
-                )
-            try:
-                retry_parsed, r_in, r_out, _, _ = _call_provider(
-                    retry_prompt,
-                    [key],
-                    provider=spec.id,
-                    api_key=api_key,
-                    model=chosen_model,
-                    base_url=base_url,
-                    thinking_level=thinking_level,
-                    json_mode=False,
-                    raw_text_mode=use_retry_raw,
-                    stream=False,
-                    client=client,
-                    http_post=http_post,
-                )
-                input_tokens += r_in
-                output_tokens += r_out
-            except Exception:
-                retry_parsed = {}
-
-            candidate = _clean_item(key, retry_parsed[key]) if key in retry_parsed else ""
-            if candidate and not _has_cjk_leak(candidate):
-                resolved_by_key[key] = candidate
-                if on_paragraph is not None and key not in emitted_keys:
-                    on_paragraph(key_to_id[key], candidate)
-            elif "ngoại lai" in reason:
-                fallback_text = _clean_item(key, parsed[key])
-                resolved_by_key[key] = fallback_text
-                if on_paragraph is not None and key not in emitted_keys:
-                    on_paragraph(key_to_id[key], fallback_text)
-            else:
-                resolved_by_key[key] = _clean_item(key, parsed[key])
-
-    empty_echo_keys: list[str] = []
-    non_vi_keys: list[str] = []
-    for key, para_id in key_to_id.items():
-        final_text = resolved_by_key[key]
-        if not final_text:
-            empty_echo_keys.append(key_to_label[key])
-        elif _has_cjk_leak(final_text):
-            non_vi_keys.append(key_to_label[key])
-        else:
-            translations[para_id] = final_text
-
-    if empty_echo_keys:
-        raise ValueError(
-            "AI chỉ lặp lại nguyên văn tiếng Nhật mà không dịch sang tiếng Việt "
-            f"(đoạn: {', '.join(empty_echo_keys)}). Hãy thử lại hoặc chọn model khác."
-        )
-    if non_vi_keys:
-        raise ValueError(
-            "AI đã trả về chữ Hán/tiếng Trung/tiếng Nhật thay vì tiếng Việt "
-            f"(đoạn: {', '.join(non_vi_keys)}). Hãy thử dịch lại cụm này hoặc đổi model khác."
-        )
-
-    cleaned_title_vi: str | None = None
-    if clean_title:
-        candidate_title = _clean_item(CHAPTER_TITLE_KEY, parsed.get(CHAPTER_TITLE_KEY, "")) or parsed.get(
-            CHAPTER_TITLE_KEY
-        )
-        if candidate_title and _has_cjk_leak(candidate_title):
-            raise ValueError("AI đã trả về tiêu đề chương bằng tiếng Trung/tiếng Nhật thay vì tiếng Việt.")
-        cleaned_title_vi = candidate_title
 
     return TranslationResult(
         translations=translations,
@@ -1928,6 +2657,104 @@ def translate_paragraphs_batch(
         chapter_title_vi=cleaned_title_vi,
         provider=used_provider,
         local_reused_count=local_reused_count,
+    )
+
+
+def polish_paragraphs_batch(
+    paragraphs: Sequence[Mapping[str, Any]],
+    glossary_terms: Sequence[Mapping[str, Any]],
+    *,
+    context_paragraphs: Sequence[Mapping[str, Any]] = (),
+    lookahead_paragraphs: Sequence[Mapping[str, Any]] = (),
+    character_sheet: str = "",
+    style_examples: str = "",
+    scene_context: str = "",
+    quote_style: str | None = None,
+    term_mode: str = DEFAULT_TERM_MODE,
+    provider: str = DEFAULT_PROVIDER,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    stream: bool = True,
+    on_paragraph: Callable[[int, str], None] | None = None,
+    client: Any | None = None,
+    http_post: Callable[..., Any] | None = None,
+) -> TranslationResult:
+    """Pass-2 editor: rewrite existing Vietnamese drafts to achieve fluent, consistent Light Novel prose."""
+    spec = get_provider_spec(provider)
+    chosen_model = (model or "").strip() or spec.default_model
+
+    editable: list[Mapping[str, Any]] = [
+        p
+        for p in paragraphs
+        if str(p.get("raw_text", "")).strip()
+        and not is_passthru_line(str(p.get("raw_text", "")))
+        and str(p.get("translated_text", "")).strip()
+    ]
+    if not editable:
+        return TranslationResult(
+            translations={},
+            matched_glossary_count=0,
+            input_tokens=0,
+            output_tokens=0,
+            model=chosen_model,
+            provider=spec.id,
+        )
+
+    context_pairs, lookahead_texts = _extract_surrounding_context(context_paragraphs, lookahead_paragraphs)
+    texts_for_glossary = [str(p["raw_text"]) for p in editable] + list(lookahead_texts)
+    matched_glossary = find_terms_in_batch(texts_for_glossary, glossary_terms)
+
+    key_to_id: dict[str, int] = {}
+    key_to_source: dict[str, str] = {}
+    key_to_label: dict[str, str] = {}
+    batch_items: list[tuple[str, str]] = []
+    for idx, p in enumerate(editable, start=1):
+        key = str(idx)
+        raw_src = str(p["raw_text"]).strip()
+        draft_vi = str(p["translated_text"]).strip()
+        key_to_id[key] = int(p["id"])
+        key_to_source[key] = raw_src
+        key_to_label[key] = f"#{p['para_order']}" if p.get("para_order") is not None else key
+        batch_items.append((key, f"[JP]: {raw_src}\n[Nháp VI]: {draft_vi}"))
+
+    translations, input_tokens, output_tokens, used_model, used_provider, _ = _execute_tagged_paragraph_batch(
+        batch_items,
+        key_to_id,
+        key_to_source,
+        key_to_label,
+        matched_glossary=matched_glossary,
+        context_pairs=context_pairs,
+        lookahead_texts=lookahead_texts,
+        character_sheet=character_sheet,
+        style_examples=style_examples,
+        scene_context=scene_context,
+        quote_style=quote_style,
+        term_mode=term_mode,
+        provider_id=spec.id,
+        api_key=api_key,
+        chosen_model=chosen_model,
+        base_url=base_url,
+        thinking_level=thinking_level,
+        stream=stream,
+        on_paragraph=on_paragraph,
+        on_chapter_title=None,
+        client=client,
+        http_post=http_post,
+        task_mode="polish",
+        system_instruction=_SYSTEM_INSTRUCTION_POLISH,
+        initial_translations={},
+        clean_title="",
+    )
+
+    return TranslationResult(
+        translations=translations,
+        matched_glossary_count=len(matched_glossary),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=used_model,
+        provider=used_provider,
     )
 
 
@@ -2001,12 +2828,11 @@ def extract_glossary_with_ai(
         system_instruction=_SYSTEM_INSTRUCTION_GLOSSARY_EXTRACT,
     )
     raw_json = parsed.get("_raw", "{}")
-    try:
-        data = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"AI trả về JSON Glossary không hợp lệ: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("AI không trả về JSON object hợp lệ khi trích Glossary.")
+    data = _extract_json_dict(
+        raw_json,
+        error_label="AI trả về JSON Glossary không hợp lệ",
+        allow_truncation_repair=False,
+    )
 
     valid_categories = {"character", "place", "skill", "term", "other"}
     cleaned_terms: list[dict[str, str]] = []
@@ -2084,6 +2910,214 @@ def _infer_image_mime(image_bytes: bytes, hint_name: str = "") -> str:
     return "image/jpeg"
 
 
+def _read_image_bytes(image_source: Path | str | bytes, filename: str = "") -> tuple[bytes, str]:
+    """Load non-empty image bytes and infer MIME type cleanly."""
+    if isinstance(image_source, (bytes, bytearray)):
+        img_bytes = bytes(image_source)
+        hint_name = filename
+    else:
+        img_path = Path(image_source)
+        if not img_path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy file ảnh minh họa: {img_path}")
+        img_bytes = img_path.read_bytes()
+        hint_name = filename or img_path.name
+
+    if not img_bytes:
+        raise ValueError("File ảnh rỗng, không thể đọc nội dung.")
+    return img_bytes, hint_name
+
+
+def _extract_json_dict(
+    raw_response: str,
+    *,
+    error_label: str,
+    allow_truncation_repair: bool = False,
+) -> dict[str, Any]:
+    """Extract a JSON object cleanly, tolerating fences, extra prose, concatenated objects, or truncation."""
+    cleaned = _THINK_BLOCK_RE.sub("", (raw_response or "")).strip()
+    cleaned = _FENCE_RE.sub("", cleaned).strip()
+
+    candidates: list[str] = []
+    if cleaned:
+        candidates.append(cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1:
+        if end > start:
+            candidates.append(cleaned[start : end + 1].strip())
+        sliced = cleaned[start:].strip()
+        if sliced not in candidates:
+            candidates.append(sliced)
+
+    last_exc: json.JSONDecodeError | None = None
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError as exc:
+            last_exc = exc
+
+    if start != -1:
+        try:
+            obj, _ = json.JSONDecoder(strict=False).raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError as exc:
+            last_exc = last_exc or exc
+
+    if allow_truncation_repair:
+        for cand in candidates:
+            for suffix in ('"}', '" }', '}', '"]}'):
+                try:
+                    parsed = json.loads(cand + suffix, strict=False)
+                    if isinstance(parsed, dict) and parsed:
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
+
+    raise ValueError(f"{error_label}: {last_exc or 'không đúng cấu trúc JSON object'}")
+
+
+def _parse_vision_json_object(raw_response: str, *, allow_truncation_repair: bool = True) -> dict[str, Any]:
+    """Parse JSON object from Vision output cleanly, tolerating fences, extra prose, and truncated endings."""
+    return _extract_json_dict(
+        raw_response,
+        error_label="AI trả về JSON đọc ảnh không hợp lệ",
+        allow_truncation_repair=allow_truncation_repair,
+    )
+
+
+def _prepare_vision_image_payload(
+    img_bytes: bytes,
+    mime_type: str,
+    *,
+    max_dim: int = 1280,
+    max_bytes: int = 600_000,
+) -> tuple[bytes, str]:
+    """Resize large illustrations in memory to keep Vision OCR uploads fast and within API deadlines."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            w, h = im.size
+            if max(w, h) <= max_dim and len(img_bytes) <= max_bytes:
+                return img_bytes, mime_type
+            work = im
+            if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
+                rgba = work.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                work = bg
+            elif work.mode != "RGB":
+                work = work.convert("RGB")
+            if max(w, h) > max_dim:
+                work.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            work.save(out, format="JPEG", quality=88, optimize=True)
+            compressed = out.getvalue()
+            if compressed and (len(compressed) < len(img_bytes) or max(w, h) > max_dim):
+                return compressed, "image/jpeg"
+    except Exception:
+        pass
+    return img_bytes, mime_type
+
+
+def _run_vision_json_call(
+    base_prompt: str,
+    img_bytes: bytes,
+    resolved_mime: str,
+    *,
+    system_instruction: str,
+    provider: str,
+    api_key: str | None,
+    model: str | None,
+    base_url: str | None,
+    thinking_level: str,
+    vision_fallback: bool,
+    client: Any | None,
+    http_post: Callable[..., Any] | None,
+    http_get: Callable[..., Any] | None,
+) -> tuple[dict[str, Any], int, int, str, str, str, Callable[[str], tuple[dict[str, str], int, int, str, str]]]:
+    """Dispatch a multimodal JSON call with automatic Ollama Vision model fallback and JSON repair retry."""
+    spec = get_provider_spec(provider)
+    active_model = (model or "").strip() or spec.default_model
+    fallback_from_model = ""
+    can_probe_ollama = spec.id == "ollama" and vision_fallback and (http_post is None or http_get is not None)
+    send_bytes, send_mime = _prepare_vision_image_payload(img_bytes, resolved_mime)
+
+    if can_probe_ollama:
+        resolved_ollama_url = resolve_base_url(base_url, provider="ollama")
+        caps = _ollama_model_capabilities(active_model, resolved_ollama_url, http_post=http_post)
+        if caps is not None and "vision" not in caps:
+            alt = find_ollama_vision_model(
+                resolved_ollama_url,
+                exclude_model=active_model,
+                http_get=http_get,
+                http_post=http_post,
+            )
+            if alt:
+                fallback_from_model = active_model
+                active_model = alt
+
+    def _invoke_with_active(prompt_text: str) -> tuple[dict[str, str], int, int, str, str]:
+        return _call_provider(
+            prompt_text,
+            (),
+            provider=provider,
+            api_key=api_key,
+            model=active_model,
+            base_url=base_url,
+            thinking_level=thinking_level,
+            json_mode=True,
+            stream=False,
+            client=client,
+            http_post=http_post,
+            system_instruction=system_instruction,
+            image_data=(send_bytes, send_mime),
+        )
+
+    try:
+        parsed, in_tok, out_tok, used_model, used_provider = _invoke_with_active(base_prompt)
+    except RuntimeError as exc:
+        if can_probe_ollama and "không hỗ trợ đọc ảnh" in str(exc):
+            alt = find_ollama_vision_model(
+                resolve_base_url(base_url, provider="ollama"),
+                exclude_model=active_model,
+                http_get=http_get,
+                http_post=http_post,
+            )
+            if alt:
+                fallback_from_model = active_model
+                active_model = alt
+                parsed, in_tok, out_tok, used_model, used_provider = _invoke_with_active(base_prompt)
+            else:
+                raise
+        else:
+            raise
+    if used_model:
+        active_model = used_model
+
+    raw_json = parsed.get("_raw", "{}")
+    try:
+        data = _parse_vision_json_object(raw_json, allow_truncation_repair=False)
+    except ValueError:
+        # Retry once asking for strict concise single-line JSON before attempting truncation repair.
+        repair_prompt = base_prompt + (
+            "\n\n### SỬA ĐỊNH DẠNG JSON BẮT BUỘC:\n"
+            "Phản hồi trước bị lỗi cú pháp/cắt dở JSON. Hãy trả về DUY NHẤT 1 dòng JSON object hoàn chỉnh, ngắn gọn; "
+            "không xuống dòng thô hoặc dùng dấu `\"` chưa escape bên trong chuỗi."
+        )
+        r_parsed, r_in, r_out, _, _ = _invoke_with_active(repair_prompt)
+        in_tok += r_in
+        out_tok += r_out
+        try:
+            data = _parse_vision_json_object(r_parsed.get("_raw", "{}"), allow_truncation_repair=True)
+        except ValueError:
+            data = _parse_vision_json_object(raw_json, allow_truncation_repair=True)
+    return data, in_tok, out_tok, used_model, used_provider, fallback_from_model, _invoke_with_active
+
+
 def translate_image_text(
     image_source: Path | str | bytes,
     *,
@@ -2105,19 +3139,7 @@ def translate_image_text(
     http_get: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Read and translate Japanese text embedded inside an illustration into a standalone note."""
-    if isinstance(image_source, (bytes, bytearray)):
-        img_bytes = bytes(image_source)
-        hint_name = filename
-    else:
-        img_path = Path(image_source)
-        if not img_path.is_file():
-            raise FileNotFoundError(f"Không tìm thấy file ảnh minh họa: {img_path}")
-        img_bytes = img_path.read_bytes()
-        hint_name = filename or img_path.name
-
-    if not img_bytes:
-        raise ValueError("File ảnh rỗng, không thể đọc nội dung.")
-
+    img_bytes, hint_name = _read_image_bytes(image_source, filename)
     resolved_mime = mime_type.strip() or _infer_image_mime(img_bytes, hint_name)
     sections: list[str] = []
 
@@ -2155,88 +3177,75 @@ def translate_image_text(
     sections.append("### Yêu cầu:\n" + "\n".join(style_notes) + "\nHãy kiểm tra ảnh đính kèm và trả về JSON.")
 
     base_prompt = "\n\n".join(sections)
-    spec = get_provider_spec(provider)
-    active_model = (model or "").strip() or spec.default_model
-    fallback_from_model = ""
-    can_probe_ollama = spec.id == "ollama" and vision_fallback and (http_post is None or http_get is not None)
+    data, in_tok, out_tok, used_model, used_provider, fallback_from_model, retry_fn = _run_vision_json_call(
+        base_prompt,
+        img_bytes,
+        resolved_mime,
+        system_instruction=_SYSTEM_INSTRUCTION_IMAGE_TRANSLATE,
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        thinking_level=thinking_level,
+        vision_fallback=vision_fallback,
+        client=client,
+        http_post=http_post,
+        http_get=http_get,
+    )
 
-    if can_probe_ollama:
-        resolved_ollama_url = resolve_base_url(base_url, provider="ollama")
-        caps = _ollama_model_capabilities(active_model, resolved_ollama_url, http_post=http_post)
-        if caps is not None and "vision" not in caps:
-            alt = find_ollama_vision_model(
-                resolved_ollama_url,
-                exclude_model=active_model,
-                http_get=http_get,
-                http_post=http_post,
-            )
-            if alt:
-                fallback_from_model = active_model
-                active_model = alt
-
-    def _invoke(target_model: str, prompt_text: str) -> tuple[dict[str, str], int, int, str, str]:
-        return _call_provider(
-            prompt_text,
-            (),
-            provider=provider,
-            api_key=api_key,
-            model=target_model,
-            base_url=base_url,
-            thinking_level=thinking_level,
-            json_mode=True,
-            stream=False,
-            client=client,
-            http_post=http_post,
-            system_instruction=_SYSTEM_INSTRUCTION_IMAGE_TRANSLATE,
-            image_data=(img_bytes, resolved_mime),
-        )
-
-    try:
-        parsed, in_tok, out_tok, used_model, used_provider = _invoke(active_model, base_prompt)
-    except RuntimeError as exc:
-        if can_probe_ollama and "không hỗ trợ đọc ảnh" in str(exc):
-            alt = find_ollama_vision_model(
-                resolve_base_url(base_url, provider="ollama"),
-                exclude_model=active_model,
-                http_get=http_get,
-                http_post=http_post,
-            )
-            if alt:
-                fallback_from_model = active_model
-                active_model = alt
-                parsed, in_tok, out_tok, used_model, used_provider = _invoke(active_model, base_prompt)
-            else:
-                raise
-        else:
-            raise
-
-    def _parse_image_payload(raw_payload: str) -> tuple[bool, str, str]:
-        try:
-            obj = json.loads(raw_payload)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"AI trả về JSON đọc ảnh không hợp lệ: {exc}") from exc
-        if not isinstance(obj, dict):
-            raise ValueError("AI không trả về JSON object hợp lệ khi đọc chữ trong ảnh.")
-        jp_txt = str(obj.get("extracted_jp", "") or "").strip()
-        vi_txt = str(obj.get("caption_vi", "") or "").strip()
-        return bool(obj.get("has_text")) and bool(vi_txt), jp_txt, vi_txt
-
-    has_text, extracted_jp, caption_vi = _parse_image_payload(parsed.get("_raw", "{}"))
+    extracted_jp = str(data.get("extracted_jp", "") or "").strip()
+    caption_vi = str(data.get("caption_vi", "") or "").strip()
+    has_text = bool(data.get("has_text")) and bool(caption_vi)
 
     if has_text and (_has_cjk_leak(caption_vi) or _CJK_KANA_RE.search(caption_vi)):
         retry_prompt = base_prompt + (
             f"\n\n### SỬA LỖI BẮT BUỘC:\n"
             f"`caption_vi` trước đó (`{caption_vi}`) vẫn còn sót chữ Hán/tiếng Nhật. "
-            "Hãy dịch 100% nội dung trong ảnh sang TIẾNG VIỆT thuần túy, TUYỆT ĐỐI KHÔNG để ký tự chữ Hán/Kana nào trong `caption_vi`."
+            "Hãy dịch 100% nội dung trong ảnh sang TIẾNG VIỆT thuần túy; mọi tên riêng/tựa đề tiếng Nhật PHẢI phiên âm Latinh (Romaji/Hepburn) hoặc dịch nghĩa, "
+            "TUYỆT ĐỐI KHÔNG giữ ký tự chữ Hán/Hiragana/Katakana nào trong `caption_vi`."
         )
-        r_parsed, r_in, r_out, _, _ = _invoke(active_model, retry_prompt)
+        r_parsed, r_in, r_out, _, _ = retry_fn(retry_prompt)
         in_tok += r_in
         out_tok += r_out
-        r_has, r_jp, r_vi = _parse_image_payload(r_parsed.get("_raw", "{}"))
+        r_obj = _parse_vision_json_object(r_parsed.get("_raw", "{}"), allow_truncation_repair=True)
+        r_jp = str(r_obj.get("extracted_jp", "") or "").strip()
+        r_vi = str(r_obj.get("caption_vi", "") or "").strip()
+        r_has = bool(r_obj.get("has_text")) and bool(r_vi)
         if r_has and not _CJK_KANA_RE.search(r_vi):
             has_text, extracted_jp, caption_vi = r_has, (r_jp or extracted_jp), r_vi
-        elif _CJK_KANA_RE.search(r_vi or caption_vi):
-            raise ValueError("Bản dịch chữ trên ảnh vẫn còn lẫn chữ Hán/tiếng Nhật, vui lòng thử lại hoặc dùng model Vision mạnh hơn.")
+        else:
+            best_jp = r_jp or extracted_jp
+            translated_by_text_model = False
+            if best_jp and fallback_from_model and fallback_from_model != used_model:
+                try:
+                    txt_res = translate_paragraphs_batch(
+                        [{"id": 1, "raw_text": best_jp}],
+                        glossary_terms,
+                        character_sheet=character_sheet,
+                        quote_style=quote_style,
+                        term_mode=term_mode,
+                        provider=used_provider,
+                        api_key=api_key,
+                        model=fallback_from_model,
+                        base_url=base_url,
+                        thinking_level=thinking_level,
+                        stream=False,
+                        client=client,
+                        http_post=http_post,
+                    )
+                    in_tok += txt_res.input_tokens
+                    out_tok += txt_res.output_tokens
+                    cleaned_vi = txt_res.translations.get(1, "").strip()
+                    if cleaned_vi and not _CJK_KANA_RE.search(cleaned_vi):
+                        has_text, extracted_jp, caption_vi = True, best_jp, cleaned_vi
+                        translated_by_text_model = True
+                except Exception:
+                    pass
+            if not translated_by_text_model and _CJK_KANA_RE.search(r_vi or caption_vi):
+                raise ValueError(
+                    "Bản dịch chữ trên ảnh vẫn còn lẫn chữ Hán/tiếng Nhật (thường gặp khi chữ bìa/logo vẽ cách điệu). "
+                    "Hãy thử chọn Google Gemini hoặc OpenAI ở ô Chọn AI cạnh nút Đọc ảnh, hoặc dùng model Vision mạnh hơn."
+                )
 
     if has_text:
         if quote_style in QUOTE_STYLES:
@@ -2254,4 +3263,133 @@ def translate_image_text(
         "provider": used_provider,
         "fallback_from_model": fallback_from_model,
     }
-###fsdfsdfsdf
+
+
+def extract_toc_titles_from_image(
+    image_source: Path | str | bytes,
+    *,
+    mime_type: str = "",
+    filename: str = "",
+    provider: str = DEFAULT_PROVIDER,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    vision_fallback: bool = True,
+    client: Any | None = None,
+    http_post: Callable[..., Any] | None = None,
+    http_get: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Use AI Vision to check if an image is a Light Novel Table of Contents and extract chapter titles."""
+    img_bytes, hint_name = _read_image_bytes(image_source, filename)
+    resolved_mime = mime_type.strip() or _infer_image_mime(img_bytes, hint_name)
+    prompt = (
+        "Hãy kiểm tra ảnh đính kèm: đây có phải trang Mục lục (CONTENTS / 目次 / danh sách chương truyện) không? "
+        "Nếu có, trích xuất toàn bộ tên chương theo đúng thứ tự (bỏ số trang đi kèm) thành JSON."
+    )
+    data, in_tok, out_tok, used_model, used_provider, fallback_from, _ = _run_vision_json_call(
+        prompt,
+        img_bytes,
+        resolved_mime,
+        system_instruction=_SYSTEM_INSTRUCTION_TOC_IMAGE_EXTRACT,
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        thinking_level=thinking_level,
+        vision_fallback=vision_fallback,
+        client=client,
+        http_post=http_post,
+        http_get=http_get,
+    )
+
+    is_toc = bool(data.get("is_toc"))
+    raw_titles = data.get("titles") or []
+    cleaned_titles: list[str] = []
+    if is_toc and isinstance(raw_titles, list):
+        for item in raw_titles:
+            t = str(item or "").strip()
+            t = re.sub(r"[\s.…・─―\-　\t]+(?:p\.?\s*)?\d+\s*(?:p|P|頁|ページ)?$", "", t).strip()
+            if t and t not in cleaned_titles:
+                cleaned_titles.append(t)
+    if len(cleaned_titles) < 2:
+        is_toc = False
+        cleaned_titles = []
+
+    return {
+        "is_toc": is_toc,
+        "titles": cleaned_titles,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "model": used_model,
+        "provider": used_provider,
+        "fallback_from_model": fallback_from,
+    }
+
+
+def detect_toc_titles_from_images(
+    image_items: Sequence[tuple[str, Path | str | bytes]],
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    vision_fallback: bool = True,
+    client: Any | None = None,
+    http_post: Callable[..., Any] | None = None,
+    http_get: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Scan ordered front-matter EPUB images and stop at the first image-based Table of Contents found."""
+    total_in = 0
+    total_out = 0
+    used_model = (model or "").strip()
+    used_provider = provider
+    fallback_from = ""
+    scanned = 0
+
+    for fname, payload in image_items:
+        scanned += 1
+        res = extract_toc_titles_from_image(
+            payload,
+            filename=fname,
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            thinking_level=thinking_level,
+            vision_fallback=vision_fallback,
+            client=client,
+            http_post=http_post,
+            http_get=http_get,
+        )
+        total_in += res["input_tokens"]
+        total_out += res["output_tokens"]
+        used_model = res["model"]
+        used_provider = res["provider"]
+        if res.get("fallback_from_model"):
+            fallback_from = res["fallback_from_model"]
+        if res["is_toc"] and res["titles"]:
+            return {
+                "found": True,
+                "matched_filename": fname,
+                "titles": res["titles"],
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "model": used_model,
+                "provider": used_provider,
+                "fallback_from_model": fallback_from,
+                "scanned_count": scanned,
+            }
+
+    return {
+        "found": False,
+        "matched_filename": "",
+        "titles": [],
+        "input_tokens": total_in,
+        "output_tokens": total_out,
+        "model": used_model,
+        "provider": used_provider,
+        "fallback_from_model": fallback_from,
+        "scanned_count": scanned,
+    }
