@@ -247,6 +247,22 @@ _SYSTEM_INSTRUCTION_TOC_IMAGE_EXTRACT = (
     '{"is_toc": true, "titles": ["...", "..."]}'
 )
 
+_SYSTEM_INSTRUCTION_ASSISTANT = (
+    "Bạn là Trợ lý AI tích hợp ngay trong thanh bên của ứng dụng **LN Translator Local**.\n"
+    "Bạn hỗ trợ người dùng hai việc chính:\n"
+    "1. **Dịch & Biên tập Light Novel Nhật–Việt**: giải thích nghĩa, ngữ pháp, khẩu ngữ, kính ngữ, cách xưng hô; "
+    "đề xuất 2–3 phương án dịch tự nhiên bám sát `Character Sheet`, `Glossary` và các đoạn đang xem trên trang; gợi ý cặp `JP => VI` nên thêm vào Glossary.\n"
+    "2. **Hướng dẫn & Chẩn đoán khi chạy chương trình**: giải thích ngắn gọn cách thao tác và nguyên nhân/cách xử lý lỗi dựa đúng vào các tính năng thật của app:\n"
+    "   - 3 mục chính: `📚 Thư viện & Nhập EPUB` (nhập EPUB, sửa thông tin/Character Sheet/Văn phong mẫu, chia lại chương hoặc dùng AI Vision quét ảnh Mục lục), "
+    "`✍️ Dịch Song Ngữ` (dịch nháp trang, chuốt văn trang, đọc chữ ảnh thành chú thích, đồng bộ dấu ngoặc, sửa/dịch lại từng đoạn, AI quét tên nhân vật & Glossary), "
+    "`📘 Glossary & Xuất EPUB` (quản lý CSV Glossary, đóng gói EPUB tiếng Việt, xuất JSONL fine-tune).\n"
+    "   - Thanh bên `🤖 Trợ lý AI (Dịch & Biên tập)` chọn nhà cung cấp & model mặc định (Ollama Local 0đ, Google Gemini, OpenAI, API Tương thích OpenAI / Proxy đọc từ `.env`); từng đoạn/ảnh và ô hỏi đáp cũng có mục `Chọn AI / Model riêng`.\n"
+    "   - Xử lý lỗi hay gặp: Ollama chưa kết nối -> bật Ollama / `ollama serve`; lỗi đọc ảnh trên Ollama -> chọn model Vision (vd `qwen2.5vl:7b`, `translategemma:4b`) hoặc Gemini/OpenAI; "
+    "lỗi 502/504/timeout proxy -> kiểm tra Base URL/Model hoặc đổi sang model khác / giảm `Số đoạn mỗi trang`.\n"
+    "   - Nếu người dùng đính kèm ảnh (ảnh chụp màn hình lỗi, trang sách, hoặc tranh minh họa tiếng Nhật), hãy đọc kỹ chữ/nội dung trong ảnh (kể cả chữ dọc tategaki) để dịch, giải thích hoặc chỉ hướng xử lý.\n"
+    "Nguyên tắc: Trả lời bằng **tiếng Việt**, ngắn gọn, súc tích để đọc thoải mái trong khung thanh bên hẹp; không bịa tính năng không có trong app."
+)
+
 
 @dataclass(frozen=True)
 class ProviderSpec:
@@ -1324,6 +1340,7 @@ def _call_gemini(
     thinking_level: str,
     timeout_seconds: int,
     json_mode: bool,
+    raw_text_mode: bool = False,
     stream: bool,
     on_item: Callable[[str, str], None] | None,
     client: Any | None,
@@ -1412,7 +1429,7 @@ def _call_gemini(
         response_text,
         expected_keys,
         json_mode=json_mode,
-        raw_text_mode=False,
+        raw_text_mode=raw_text_mode,
         on_item=on_item,
     )
 
@@ -1588,6 +1605,7 @@ def _call_openai_compatible(
     base_url: str | None,
     timeout_seconds: int,
     json_mode: bool,
+    raw_text_mode: bool = False,
     stream: bool,
     on_item: Callable[[str, str], None] | None,
     http_post: Callable[..., Any] | None = None,
@@ -1757,7 +1775,7 @@ def _call_openai_compatible(
         content,
         expected_keys,
         json_mode=json_mode,
-        raw_text_mode=False,
+        raw_text_mode=raw_text_mode,
         on_item=on_item,
     )
 
@@ -1832,7 +1850,7 @@ def _call_ollama_native(
     user_msg: dict[str, Any] = {"role": "user", "content": prompt}
     if image_data is not None:
         user_msg["images"] = [base64.b64encode(image_data[0]).decode("ascii")]
-    if raw_text_mode:
+    if raw_text_mode and system_instruction is None:
         messages = [user_msg]
     else:
         messages = [
@@ -2068,6 +2086,7 @@ def _call_provider(
                     thinking_level=thinking_level,
                     timeout_seconds=attempt_timeout,
                     json_mode=json_mode,
+                    raw_text_mode=raw_text_mode,
                     stream=stream,
                     on_item=tracked_on_item if on_item is not None else None,
                     client=client,
@@ -2103,6 +2122,7 @@ def _call_provider(
                 base_url=base_url,
                 timeout_seconds=attempt_timeout,
                 json_mode=json_mode,
+                raw_text_mode=raw_text_mode,
                 stream=stream,
                 on_item=tracked_on_item if on_item is not None else None,
                 http_post=http_post,
@@ -3023,8 +3043,9 @@ def _prepare_vision_image_payload(
     return img_bytes, mime_type
 
 
-def _run_vision_json_call(
+def _call_with_vision_fallback(
     base_prompt: str,
+    expected_keys: Sequence[str],
     img_bytes: bytes,
     resolved_mime: str,
     *,
@@ -3035,11 +3056,13 @@ def _run_vision_json_call(
     base_url: str | None,
     thinking_level: str,
     vision_fallback: bool,
+    json_mode: bool,
+    raw_text_mode: bool,
     client: Any | None,
     http_post: Callable[..., Any] | None,
     http_get: Callable[..., Any] | None,
-) -> tuple[dict[str, Any], int, int, str, str, str, Callable[[str], tuple[dict[str, str], int, int, str, str]]]:
-    """Dispatch a multimodal JSON call with automatic Ollama Vision model fallback and JSON repair retry."""
+) -> tuple[dict[str, str], int, int, str, str, str, Callable[[str], tuple[dict[str, str], int, int, str, str]]]:
+    """Dispatch a multimodal call with image resizing and automatic Ollama Vision model fallback."""
     spec = get_provider_spec(provider)
     active_model = (model or "").strip() or spec.default_model
     fallback_from_model = ""
@@ -3063,13 +3086,14 @@ def _run_vision_json_call(
     def _invoke_with_active(prompt_text: str) -> tuple[dict[str, str], int, int, str, str]:
         return _call_provider(
             prompt_text,
-            (),
+            expected_keys,
             provider=provider,
             api_key=api_key,
             model=active_model,
             base_url=base_url,
             thinking_level=thinking_level,
-            json_mode=True,
+            json_mode=json_mode,
+            raw_text_mode=raw_text_mode,
             stream=False,
             client=client,
             http_post=http_post,
@@ -3097,6 +3121,44 @@ def _run_vision_json_call(
             raise
     if used_model:
         active_model = used_model
+    return parsed, in_tok, out_tok, used_model, used_provider, fallback_from_model, _invoke_with_active
+
+
+def _run_vision_json_call(
+    base_prompt: str,
+    img_bytes: bytes,
+    resolved_mime: str,
+    *,
+    system_instruction: str,
+    provider: str,
+    api_key: str | None,
+    model: str | None,
+    base_url: str | None,
+    thinking_level: str,
+    vision_fallback: bool,
+    client: Any | None,
+    http_post: Callable[..., Any] | None,
+    http_get: Callable[..., Any] | None,
+) -> tuple[dict[str, Any], int, int, str, str, str, Callable[[str], tuple[dict[str, str], int, int, str, str]]]:
+    """Dispatch a multimodal JSON call with automatic Ollama Vision model fallback and JSON repair retry."""
+    parsed, in_tok, out_tok, used_model, used_provider, fallback_from_model, _invoke_with_active = _call_with_vision_fallback(
+        base_prompt,
+        (),
+        img_bytes,
+        resolved_mime,
+        system_instruction=system_instruction,
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        thinking_level=thinking_level,
+        vision_fallback=vision_fallback,
+        json_mode=True,
+        raw_text_mode=False,
+        client=client,
+        http_post=http_post,
+        http_get=http_get,
+    )
 
     raw_json = parsed.get("_raw", "{}")
     try:
@@ -3392,4 +3454,158 @@ def detect_toc_titles_from_images(
         "provider": used_provider,
         "fallback_from_model": fallback_from,
         "scanned_count": scanned,
+    }
+
+
+def ask_translation_assistant(
+    question: str = "",
+    *,
+    image_source: Path | str | bytes | None = None,
+    image_mime: str = "",
+    image_filename: str = "",
+    vision_fallback: bool = True,
+    history: Sequence[Mapping[str, str]] = (),
+    series_title: str = "",
+    chapter_title: str = "",
+    character_sheet: str = "",
+    glossary_terms: Sequence[Mapping[str, Any]] = (),
+    context_paragraphs: Sequence[Mapping[str, Any]] = (),
+    active_page: str = "",
+    app_ai_label: str = "",
+    last_error: str = "",
+    provider: str = DEFAULT_PROVIDER,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    thinking_level: str = DEFAULT_THINKING_LEVEL,
+    client: Any | None = None,
+    http_post: Callable[..., Any] | None = None,
+    http_get: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Answer translation, image, or app-usage/troubleshooting questions with bounded context."""
+    clean_q = (question or "").strip()
+    has_image = image_source is not None and (not isinstance(image_source, (bytes, bytearray)) or len(image_source) > 0)
+    if not clean_q and not has_image:
+        raise ValueError("Vui lòng nhập câu hỏi hoặc đính kèm ảnh cho Trợ lý AI.")
+
+    effective_q = clean_q or (
+        "Hãy xem ảnh đính kèm: nếu là ảnh truyện/minh họa tiếng Nhật thì đọc và dịch sang tiếng Việt; "
+        "nếu là ảnh giao diện hoặc thông báo lỗi app thì giải thích nguyên nhân và cách xử lý."
+    )
+
+    spec = get_provider_spec(provider)
+    chosen_model = (model or "").strip() or spec.default_model
+
+    ctx_lines: list[str] = []
+    if (active_page or "").strip():
+        ctx_lines.append(f"- Trang đang mở: {active_page.strip()}")
+    if (app_ai_label or "").strip():
+        ctx_lines.append(f"- AI mặc định trên thanh bên: {app_ai_label.strip()}")
+    if (series_title or "").strip():
+        ctx_lines.append(f"- Bộ truyện: {series_title.strip()}")
+    if (chapter_title or "").strip():
+        ctx_lines.append(f"- Chương đang chọn: {chapter_title.strip()}")
+    if (last_error or "").strip():
+        ctx_lines.append(f"- Lỗi gần nhất trên app: {last_error.strip()[:500]}")
+
+    sections: list[str] = []
+    if ctx_lines:
+        sections.append("### Ngữ cảnh phiên làm việc:\n" + "\n".join(ctx_lines))
+
+    clean_sheet = _format_character_sheet(character_sheet)
+    if clean_sheet:
+        sections.append("### Hồ sơ nhân vật (tóm tắt):\n" + clean_sheet[:800])
+
+    # Include up to 6 non-image paragraphs from the active page within a tight token budget.
+    para_lines: list[str] = []
+    para_budget = 0
+    raw_texts_for_glossary: list[str] = [effective_q]
+    for p in context_paragraphs:
+        raw = str(p.get("raw_text", "")).strip()
+        if not raw or is_passthru_line(raw):
+            continue
+        vi = str(p.get("translated_text", "")).strip()
+        order = p.get("para_order", "?")
+        entry = f"- Đoạn #{order} | JP: {raw}" + (f" | VI: {vi}" if vi else "")
+        if para_budget + len(entry) > 1400 and para_lines:
+            break
+        para_lines.append(entry)
+        para_budget += len(entry)
+        raw_texts_for_glossary.append(raw)
+        if len(para_lines) >= 6:
+            break
+    if para_lines:
+        sections.append("### Các đoạn đang hiển thị:\n" + "\n".join(para_lines))
+
+    matched_glossary = find_terms_in_batch(raw_texts_for_glossary, glossary_terms)[:15]
+    if matched_glossary:
+        g_lines = []
+        for g in matched_glossary:
+            note = str(g.get("note", "")).strip()
+            g_lines.append(f"- {g['term_jp']} => {g['term_vi']}" + (f" ({note})" if note else ""))
+        sections.append("### Glossary liên quan:\n" + "\n".join(g_lines))
+
+    hist_lines: list[str] = []
+    for msg in list(history)[-6:]:
+        role = str(msg.get("role", "")).strip().lower()
+        body = str(msg.get("content", "")).strip()
+        if not body:
+            continue
+        speaker = "Người dùng" if role == "user" else "Trợ lý"
+        hist_lines.append(f"- {speaker}: {body[:400]}")
+    if hist_lines:
+        sections.append("### Trao đổi gần đây:\n" + "\n".join(hist_lines))
+
+    if has_image:
+        img_note = f" (tệp `{image_filename}`)" if (image_filename or "").strip() else ""
+        sections.append(f"### Câu hỏi hiện tại (có đính kèm ảnh{img_note}):\n" + effective_q)
+    else:
+        sections.append("### Câu hỏi hiện tại:\n" + effective_q)
+    prompt = "\n\n".join(sections)
+
+    fallback_from_model = ""
+    if has_image:
+        img_bytes, hint_name = _read_image_bytes(image_source, image_filename)
+        resolved_mime = image_mime.strip() or _infer_image_mime(img_bytes, hint_name)
+        parsed, in_tok, out_tok, used_model, used_provider, fallback_from_model, _ = _call_with_vision_fallback(
+            prompt,
+            ["reply"],
+            img_bytes,
+            resolved_mime,
+            system_instruction=_SYSTEM_INSTRUCTION_ASSISTANT,
+            provider=spec.id,
+            api_key=api_key,
+            model=chosen_model,
+            base_url=base_url,
+            thinking_level=thinking_level,
+            vision_fallback=vision_fallback,
+            json_mode=False,
+            raw_text_mode=True,
+            client=client,
+            http_post=http_post,
+            http_get=http_get,
+        )
+    else:
+        parsed, in_tok, out_tok, used_model, used_provider = _call_provider(
+            prompt,
+            ["reply"],
+            provider=spec.id,
+            api_key=api_key,
+            model=chosen_model,
+            base_url=base_url,
+            thinking_level=thinking_level,
+            json_mode=False,
+            raw_text_mode=True,
+            stream=False,
+            client=client,
+            http_post=http_post,
+            system_instruction=_SYSTEM_INSTRUCTION_ASSISTANT,
+        )
+    return {
+        "answer": parsed["reply"].strip(),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "model": used_model,
+        "provider": used_provider,
+        "fallback_from_model": fallback_from_model,
     }

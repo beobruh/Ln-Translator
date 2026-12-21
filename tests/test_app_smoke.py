@@ -370,6 +370,50 @@ class AppSmokeTests(unittest.TestCase):
             self.assertEqual(at.number_input(key=page_key).value, 2)
             self.assertEqual(at.text_area(key=f"vi_{first_pid}_r3").value, f"「Sửa {first_pid} (gemini:gemini-2.5-flash)」")
 
+            # Sidebar Style-3 AI Assistant inherits sidebar AI (`ollama:qwen3:8b`) and supports custom AI/model override.
+            asst_calls: list[dict] = []
+
+            def fake_assistant(question, **kwargs):
+                asst_calls.append({"question": question, **kwargs})
+                return {
+                    "answer": f"Trả lời bằng {kwargs['provider']}:{kwargs['model']}",
+                    "input_tokens": 42,
+                    "output_tokens": 16,
+                    "model": kwargs["model"],
+                    "provider": kwargs["provider"],
+                }
+
+            self.assertEqual(at.sidebar.selectbox(key="ai_ovr_sidebar_assistant").value, "")
+            with patch("core.ai_helper.ask_translation_assistant", side_effect=fake_assistant):
+                at.sidebar.text_input(key="sidebar_assistant_question").set_value("Đoạn đang dịch nghĩa là gì?")
+                send_btn = [b for b in at.sidebar.button if "Gửi câu hỏi" in b.label][0]
+                at = send_btn.click().run(timeout=10)
+            self.assertFalse(at.exception)
+            self.assertEqual(asst_calls[-1]["provider"], "ollama")
+            self.assertEqual(asst_calls[-1]["model"], "qwen2.5:7b")
+            self.assertTrue(len(asst_calls[-1]["context_paragraphs"]) >= 1)
+
+            # Switch assistant AI independently to `openai_compatible` + `gpt-6-sol` without touching main translation AI.
+            at = at.sidebar.selectbox(key="ai_ovr_sidebar_assistant").set_value("openai_compatible").run(timeout=10)
+            at = at.sidebar.selectbox(key="ai_mdl_pick_sidebar_assistant").set_value("gpt-6-sol").run(timeout=10)
+            self.assertEqual(at.sidebar.selectbox(key="ai_provider").value, "ollama")
+            with patch("core.ai_helper.ask_translation_assistant", side_effect=fake_assistant):
+                at.sidebar.text_input(key="sidebar_assistant_question").set_value("Gợi ý cách sửa lỗi?")
+                send_btn = [b for b in at.sidebar.button if "Gửi câu hỏi" in b.label][0]
+                at = send_btn.click().run(timeout=10)
+            self.assertFalse(at.exception)
+            self.assertEqual(asst_calls[-1]["provider"], "openai_compatible")
+            self.assertEqual(asst_calls[-1]["model"], "gpt-6-sol")
+            self.assertEqual(asst_calls[-1]["api_key"], "sk-tsr-dotenv")
+            self.assertEqual(at.sidebar.selectbox(key=ch_key).value, self.cid2)
+            self.assertEqual(at.number_input(key=page_key).value, 2)
+
+            # Clear assistant history cleanly.
+            clear_btn = [b for b in at.sidebar.button if "Xóa lịch sử chat" in b.label][0]
+            at = clear_btn.click().run(timeout=10)
+            self.assertFalse(at.exception)
+            self.assertEqual([b for b in at.sidebar.button if "Xóa lịch sử chat" in b.label], [])
+
 
 if __name__ == "__main__":
     unittest.main()

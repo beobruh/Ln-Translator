@@ -22,6 +22,7 @@ from core.ai_helper import (
     TERM_MODES,
     THINKING_LEVELS,
     TranslationResult,
+    ask_translation_assistant,
     audit_translation_issues,
     detect_toc_titles_from_images,
     detect_unregistered_katakana,
@@ -307,6 +308,7 @@ def _render_item_ai_override(
     is_vision: bool = False,
     as_expander: bool = True,
     in_form: bool = True,
+    stacked: bool = False,
 ) -> tuple[str, str]:
     """Render a compact AI + model selector for one item (library action, paragraph, or image)."""
     env_keys = get_configured_api_keys()
@@ -345,23 +347,41 @@ def _render_item_ai_override(
     badge = " (đang tùy chỉnh)" if has_override else ""
 
     def _draw_controls() -> tuple[str, str]:
-        c1, c2 = st.columns(2)
-        chosen_pid = c1.selectbox(
-            "Nhà cung cấp AI",
-            options=options,
-            key=ovr_key,
-            format_func=_fmt_provider,
-        )
-        picked_m = c2.selectbox(
-            "Model riêng",
-            options=pick_options,
-            key=pick_key,
-            format_func=lambda m: (
-                "Theo mặc định AI trên"
-                if m == ""
-                else ("✍️ Nhập tên model khác..." if m == "__custom__" else m)
-            ),
-        )
+        if stacked:
+            chosen_pid = st.selectbox(
+                "Nhà cung cấp AI",
+                options=options,
+                key=ovr_key,
+                format_func=_fmt_provider,
+            )
+            picked_m = st.selectbox(
+                "Model riêng",
+                options=pick_options,
+                key=pick_key,
+                format_func=lambda m: (
+                    "Theo mặc định AI trên"
+                    if m == ""
+                    else ("✍️ Nhập tên model khác..." if m == "__custom__" else m)
+                ),
+            )
+        else:
+            c1, c2 = st.columns(2)
+            chosen_pid = c1.selectbox(
+                "Nhà cung cấp AI",
+                options=options,
+                key=ovr_key,
+                format_func=_fmt_provider,
+            )
+            picked_m = c2.selectbox(
+                "Model riêng",
+                options=pick_options,
+                key=pick_key,
+                format_func=lambda m: (
+                    "Theo mặc định AI trên"
+                    if m == ""
+                    else ("✍️ Nhập tên model khác..." if m == "__custom__" else m)
+                ),
+            )
         typed_m = ""
         if in_form or picked_m == "__custom__":
             typed_m = st.text_input(
@@ -625,7 +645,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                         title_ai = _resolve_item_ai_settings(ai_settings, lib_title_ovr, lib_title_mdl, is_vision=False)
                         _ai_translate_series_titles(s, title_ai)
                     except Exception as exc:
-                        st.error(f"Lỗi khi gọi AI: {exc}")
+                        st.error(_record_app_error(f"Lỗi khi gọi AI: {exc}"))
 
                 confirm_key = f"confirm_del_s_{s['id']}"
                 if st.session_state.get(confirm_key):
@@ -734,7 +754,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                             )
                             st.rerun()
                         except Exception as exc:
-                            st.error(f"Không thể phân chia lại chương: {exc}")
+                            st.error(_record_app_error(f"Không thể phân chia lại chương: {exc}"))
 
                     if rs2.button(
                         "🖼️ AI quét ảnh Mục lục & chia chương",
@@ -775,7 +795,7 @@ def _render_library_page(series_list: list[dict[str, Any]], ai_settings: AISetti
                                     )
                                     st.rerun()
                         except Exception as exc:
-                            st.error(f"Lỗi khi AI quét ảnh Mục lục: {exc}")
+                            st.error(_record_app_error(f"Lỗi khi AI quét ảnh Mục lục: {exc}"))
 
 
 def _render_sidebar_ai_settings() -> AISettings:
@@ -943,6 +963,212 @@ def _render_sidebar_ai_settings() -> AISettings:
         term_mode=term_mode,
         vision_model=vision_model,
     )
+
+
+def _record_app_error(msg: str) -> str:
+    """Persist the latest non-secret error text so the sidebar AI assistant can diagnose it."""
+    clean = str(msg or "").strip()
+    if clean:
+        st.session_state["assistant_last_error"] = clean
+    return clean
+
+
+def _collect_sidebar_assistant_context(series: dict[str, Any] | None) -> dict[str, Any]:
+    """Gather lightweight active chapter/page snippets and latest error for sidebar Q&A."""
+    ctx: dict[str, Any] = {
+        "series_title": "",
+        "chapter_title": "",
+        "character_sheet": "",
+        "glossary_terms": [],
+        "context_paragraphs": [],
+        "last_error": str(st.session_state.get("assistant_last_error") or st.session_state.get("last_ai_error") or ""),
+    }
+    if series is None:
+        return ctx
+
+    sid = int(series["id"])
+    ctx["series_title"] = str(series.get("title_vi") or series.get("title_jp") or "")
+    ctx["character_sheet"] = str(series.get("character_sheet") or "")
+    ctx["glossary_terms"] = list_glossary(sid)
+
+    chapters = list_chapters(sid)
+    if not chapters:
+        return ctx
+
+    chapter_map = {c["id"]: c for c in chapters}
+    nav_mem = _nav_mem()
+    ch_widget_key = f"selected_ch_s_{sid}_r{_get_rev('ch_picker', sid)}"
+    chosen_cid = st.session_state.get(ch_widget_key)
+    if chosen_cid not in chapter_map:
+        chosen_cid = nav_mem.get("chapter_by_series", {}).get(sid)
+    if chosen_cid not in chapter_map:
+        chosen_cid = chapters[0]["id"]
+
+    chapter = chapter_map[chosen_cid]
+    ctx["chapter_title"] = f"#{chapter['chapter_order']} · {chapter['title_vi'] or chapter['title_jp']}"
+
+    only_un = bool(
+        st.session_state.get(
+            f"only_untranslated_s_{sid}",
+            nav_mem.get("only_untranslated_by_series", {}).get(sid, False),
+        )
+    )
+    page_size = int(
+        st.session_state.get(
+            f"page_size_s_{sid}",
+            nav_mem.get("page_size_by_series", {}).get(sid, 10),
+        )
+        or 10
+    )
+    all_ch_full = get_paragraphs(chosen_cid)
+    all_matching = [p for p in all_ch_full if not (p["translated_text"] or "").strip()] if only_un else all_ch_full
+    if not all_matching:
+        return ctx
+
+    total_pages = max(1, math.ceil(len(all_matching) / page_size))
+    bucket = "page_un" if only_un else "page_all"
+    raw_page = st.session_state.get(
+        f"page_ch_{chosen_cid}",
+        nav_mem.get(bucket, {}).get(chosen_cid, 1),
+    )
+    current_page = min(max(1, int(raw_page or 1)), total_pages)
+    start_idx = (current_page - 1) * page_size
+    page_slice = all_matching[start_idx : start_idx + page_size]
+
+    snippet_rows: list[dict[str, Any]] = []
+    for p in page_slice:
+        raw_t = str(p.get("raw_text") or "")
+        if extract_image_filename(raw_t) or is_passthru_line(raw_t):
+            continue
+        snippet_rows.append(
+            {
+                "para_order": p.get("para_order"),
+                "raw_text": raw_t,
+                "translated_text": _latest_para_text(p),
+            }
+        )
+        if len(snippet_rows) >= 6:
+            break
+    ctx["context_paragraphs"] = snippet_rows
+    return ctx
+
+
+def _render_sidebar_assistant(
+    active_page: str,
+    series: dict[str, Any] | None,
+    ai_settings: AISettings,
+) -> None:
+    """Render compact Style-3 sidebar Q&A assistant inheriting sidebar AI with optional override."""
+    with st.sidebar.expander("💬 Hỏi nhanh Trợ lý AI", expanded=False):
+        asst_ovr, asst_mdl = _render_item_ai_override(
+            "Trợ lý hỏi đáp",
+            key_suffix="sidebar_assistant",
+            base_ai=ai_settings,
+            is_vision=False,
+            as_expander=False,
+            in_form=False,
+            stacked=True,
+        )
+        eff_ai = _resolve_item_ai_settings(ai_settings, asst_ovr, asst_mdl, is_vision=False)
+        st.caption(
+            f"AI trả lời: **{_SHORT_PROVIDER_LABELS.get(eff_ai.provider, PROVIDERS[eff_ai.provider].label)}** · `{eff_ai.model}`"
+        )
+        include_ctx = st.checkbox(
+            "Đính kèm đoạn đang xem & lỗi gần nhất",
+            value=True,
+            key="sidebar_assistant_include_ctx",
+        )
+
+        chat_hist: list[dict[str, str]] = st.session_state.setdefault("sidebar_assistant_history", [])
+        with st.container(height=230):
+            if not chat_hist:
+                st.caption(
+                    "💡 Hỏi nghĩa câu tiếng Nhật, cách xưng hô theo Character Sheet, gợi ý Glossary, "
+                    "hoặc hỏi cách dùng / xử lý lỗi khi chạy app."
+                )
+            else:
+                for msg in chat_hist[-12:]:
+                    with st.chat_message(msg["role"]):
+                        st.markdown(msg["content"])
+
+        with st.form("sidebar_assistant_form", clear_on_submit=True):
+            up_img = st.file_uploader(
+                "Đính kèm ảnh (tùy chọn — lỗi, trang sách, chữ Nhật)",
+                type=["png", "jpg", "jpeg", "webp", "gif"],
+                key="sidebar_assistant_image",
+            )
+            q_text = st.text_input(
+                "Hỏi nhanh Trợ lý AI",
+                key="sidebar_assistant_question",
+                label_visibility="collapsed",
+                placeholder="Hỏi dịch câu, đọc ảnh, hoặc lỗi app...",
+            )
+            send_clicked = st.form_submit_button("Gửi câu hỏi", type="primary", use_container_width=True)
+
+        if send_clicked:
+            clean_q = q_text.strip()
+            has_img = up_img is not None and bool(up_img.getvalue())
+            if not clean_q and not has_img:
+                st.warning("Vui lòng nhập câu hỏi hoặc chọn ảnh trước khi gửi.")
+            else:
+                try:
+                    ctx = _collect_sidebar_assistant_context(series) if include_ctx else {}
+                    app_label = f"{PROVIDERS[ai_settings.provider].label} ({ai_settings.model})"
+                    call_ai = (
+                        _resolve_item_ai_settings(ai_settings, asst_ovr, asst_mdl, is_vision=True)
+                        if has_img
+                        else eff_ai
+                    )
+                    call_kwargs = call_ai.vision_call_kwargs() if has_img else call_ai.call_kwargs()
+                    img_bytes = up_img.getvalue() if has_img and up_img is not None else None
+                    img_name = up_img.name if has_img and up_img is not None else ""
+                    img_mime = (getattr(up_img, "type", "") or "") if has_img and up_img is not None else ""
+                    spin_model = call_kwargs.get("model") or call_ai.model
+                    with st.spinner(f"Đang hỏi {spin_model}..."):
+                        res = ask_translation_assistant(
+                            clean_q,
+                            image_source=img_bytes,
+                            image_mime=img_mime,
+                            image_filename=img_name,
+                            history=chat_hist,
+                            series_title=ctx.get("series_title", ""),
+                            chapter_title=ctx.get("chapter_title", ""),
+                            character_sheet=ctx.get("character_sheet", ""),
+                            glossary_terms=ctx.get("glossary_terms", ()),
+                            context_paragraphs=ctx.get("context_paragraphs", ()),
+                            active_page=active_page,
+                            app_ai_label=app_label,
+                            last_error=ctx.get("last_error", ""),
+                            **call_kwargs,
+                        )
+                    display_user_msg = (
+                        f"[🖼️ {img_name}]\n{clean_q}"
+                        if has_img and clean_q
+                        else (f"[🖼️ {img_name}]" if has_img else clean_q)
+                    )
+                    chat_hist.append({"role": "user", "content": display_user_msg})
+                    chat_hist.append({"role": "assistant", "content": res["answer"]})
+                    if len(chat_hist) > 20:
+                        del chat_hist[:-20]
+                    fb_note = (
+                        f" · tự dùng Vision thay `{res['fallback_from_model']}`"
+                        if res.get("fallback_from_model")
+                        else ""
+                    )
+                    st.session_state["sidebar_assistant_meta"] = (
+                        f"Model: `{res['model']}`{fb_note} · Tokens: {res['input_tokens']:,} in / {res['output_tokens']:,} out"
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Lỗi Trợ lý AI: {exc}")
+
+        meta_note = st.session_state.get("sidebar_assistant_meta")
+        if meta_note:
+            st.caption(meta_note)
+        if chat_hist and st.button("🗑️ Xóa lịch sử chat", key="clear_sidebar_assistant_btn", use_container_width=True):
+            st.session_state["sidebar_assistant_history"] = []
+            st.session_state.pop("sidebar_assistant_meta", None)
+            st.rerun()
 
 
 def _render_sidebar_quick_glossary(series_id: int) -> None:
@@ -1185,7 +1411,7 @@ def _render_translate_page(
                         )
                         st.rerun()
                 except Exception as exc:
-                    st.error(f"Lỗi khi gọi AI: {exc}")
+                    st.error(_record_app_error(f"Lỗi khi gọi AI: {exc}"))
 
         new_sheet = st.text_area(
             "Hồ sơ nhân vật & Quy tắc xưng hô (Character Sheet — tự gửi kèm khi dịch & biên tập)",
@@ -1244,7 +1470,7 @@ def _render_translate_page(
                 )
                 st.rerun()
             except Exception as exc:
-                st.error(f"Lỗi khi quét Glossary: {exc}")
+                st.error(_record_app_error(f"Lỗi khi quét Glossary: {exc}"))
 
     with st.container(border=True):
         st.caption(f"Tiêu đề Chương #{chapter['chapter_order']} · Trạng thái: `{chapter['status']}`")
@@ -1296,7 +1522,7 @@ def _render_translate_page(
                         )
                         st.rerun()
                 except Exception as exc:
-                    st.error(f"Lỗi khi gọi AI: {exc}")
+                    st.error(_record_app_error(f"Lỗi khi gọi AI: {exc}"))
 
     total_paras = chapter["paragraph_count"] or 0
     done_paras = chapter["translated_count"] or 0
@@ -1363,6 +1589,7 @@ def _render_translate_page(
 
     last_ai_error = st.session_state.pop("last_ai_error", None)
     if last_ai_error:
+        _record_app_error(last_ai_error)
         st.error(last_ai_error)
 
     page_img_items: list[tuple[dict[str, Any], str, Path | None]] = []
@@ -2072,6 +2299,7 @@ def main() -> None:
     series_list = list_series()
     active_series = _select_active_series(series_list)
     ai_settings = _render_sidebar_ai_settings()
+    _render_sidebar_assistant(page, active_series, ai_settings)
 
     if page == nav_options[0]:
         _render_library_page(series_list, ai_settings)
