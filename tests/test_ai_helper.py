@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,18 +16,23 @@ from core.ai_helper import (
     _strip_source_echo,
     audit_translation_issues,
     build_translation_prompt,
+    detect_toc_titles_from_images,
     detect_unregistered_katakana,
     extract_glossary_with_ai,
     find_foreign_word_leaks,
+    get_configured_api_keys,
     is_passthru_line,
     list_ollama_models,
     normalize_dialogue_quotes,
     parse_tagged_translations,
     parse_translation_json,
+    polish_paragraphs_batch,
     prefilter_paragraphs,
     recommended_batch_limits,
     resolve_api_key,
     resolve_base_url,
+    resolve_optional_api_key,
+    select_preferred_ai_target,
     split_adaptive_batches,
     translate_image_text,
     translate_paragraphs_batch,
@@ -236,12 +243,14 @@ class AiHelperTests(unittest.TestCase):
 
     def test_resolve_api_key_prefers_explicit_or_env(self) -> None:
         self.assertEqual(resolve_api_key("  secret-1  "), "secret-1")
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "env-key", "OPENAI_API_KEY": "oa-key"}):
-            self.assertEqual(resolve_api_key(), "env-key")
-            self.assertEqual(resolve_api_key(provider="openai"), "oa-key")
-        # Local OpenAI-compatible endpoints do not force an API key.
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(resolve_api_key(provider="openai_compatible"), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("core.ai_helper._PROJECT_ROOT", Path(tmp)):
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "env-key", "OPENAI_API_KEY": "oa-key"}):
+                    self.assertEqual(resolve_api_key(), "env-key")
+                    self.assertEqual(resolve_api_key(provider="openai"), "oa-key")
+                # Local OpenAI-compatible endpoints do not force an API key.
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(resolve_api_key(provider="openai_compatible"), "")
 
     def test_openai_provider_calls_chat_completions_and_parses_usage(self) -> None:
         calls: list[dict] = []
@@ -873,6 +882,590 @@ class AiHelperTests(unittest.TestCase):
         self.assertEqual(res["caption_vi"], "Bảng hiệu: Phòng")
         self.assertEqual(len(chat_calls), 2)
         self.assertEqual(chat_calls[0]["model"], "translategemma:4b")
+
+    def test_detect_toc_titles_from_images_scans_until_toc_found(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        responses = [
+            '{"is_toc": false, "titles": []}',
+            '{"is_toc": true, "titles": ["序章 4p", "第1章 …… 12", "Ae game thủ bắt đầu hành trình 40p"]}',
+            '{"is_toc": true, "titles": ["Should not be scanned"]}',
+        ]
+        idx = 0
+
+        class _SeqModels:
+            def generate_content(self, **_kwargs):
+                nonlocal idx
+                payload = responses[idx]
+                idx += 1
+                return SimpleNamespace(
+                    text=payload,
+                    usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=20),
+                )
+
+        res = detect_toc_titles_from_images(
+            [("cover.png", tiny_png), ("toc.png", tiny_png), ("extra.png", tiny_png)],
+            provider="gemini",
+            client=SimpleNamespace(models=_SeqModels()),
+        )
+        self.assertTrue(res["found"])
+        self.assertEqual(res["matched_filename"], "toc.png")
+        self.assertEqual(res["scanned_count"], 2)
+        self.assertEqual(res["titles"], ["序章", "第1章", "Ae game thủ bắt đầu hành trình"])
+
+    def test_prompt_lookahead_style_examples_polish_and_api_priority(self) -> None:
+        prompt = build_translation_prompt(
+            [("1", "「行こう、葵」")],
+            [{"term_jp": "葵", "term_vi": "Aoi", "note": ""}],
+            [("おはよう", "Chào buổi sáng")],
+            character_sheet="Minato gọi Aoi là cậu.",
+            style_examples="JP: 走った。\nVI: Cậu lao đi.",
+            scene_context="Đang chạy vội tới sân ga.",
+            lookahead_texts=["「遅れるぞ！」"],
+        )
+        self.assertIn("Cậu lao đi.", prompt)
+        self.assertIn("Đang chạy vội tới sân ga.", prompt)
+        self.assertIn("「遅れるぞ！」", prompt)
+
+        captured_prompts: list[str] = []
+
+        class _PolishModels:
+            def generate_content(self, **kwargs):
+                captured_prompts.append(str(kwargs.get("contents", "")))
+                return SimpleNamespace(
+                    text="<<<1>>>\n[Nháp VI]: Ngước nhìn trời xanh, lòng chợt nhẹ bẫng.\n<<<2>>>\n「Đi nào, Aoi!」",
+                    usage_metadata=SimpleNamespace(prompt_token_count=150, candidates_token_count=40),
+                )
+
+        polished = polish_paragraphs_batch(
+            [
+                {"id": 10, "para_order": 1, "raw_text": "空を見上げた。", "translated_text": "Tôi đã nhìn lên bầu trời."},
+                {"id": 11, "para_order": 2, "raw_text": "「行くぞ、葵！」", "translated_text": "'Đi thôi, Aoi!'"},
+                {"id": 12, "para_order": 3, "raw_text": "[IMAGE: p01.jpg]", "translated_text": "[IMAGE: p01.jpg]"},
+            ],
+            [{"term_jp": "葵", "term_vi": "Aoi", "note": ""}],
+            lookahead_paragraphs=[{"raw_text": "鐘が鳴った。"}],
+            style_examples="JP: 走った。\nVI: Cậu lao đi.",
+            scene_context="Sân trường sau giờ học.",
+            quote_style="jp",
+            provider="gemini",
+            client=SimpleNamespace(models=_PolishModels()),
+        )
+        self.assertEqual(polished.translations[10], "Ngước nhìn trời xanh, lòng chợt nhẹ bẫng.")
+        self.assertEqual(polished.translations[11], "「Đi nào, Aoi!」")
+        self.assertNotIn(12, polished.translations)
+        self.assertIn("Cậu lao đi.", captured_prompts[0])
+        self.assertIn("Sân trường sau giờ học.", captured_prompts[0])
+        self.assertIn("鐘が鳴った。", captured_prompts[0])
+
+        # API priority routing tests (prefer API key when entered, else fallback to Ollama)
+        routed = select_preferred_ai_target(
+            "ollama",
+            "qwen2.5:7b",
+            "http://localhost:11434",
+            explicit_keys={"gemini": "AIza-fake-key"},
+            prefer_api=True,
+            check_env=False,
+        )
+        self.assertEqual(routed["provider"], "gemini")
+        self.assertEqual(routed["api_key"], "AIza-fake-key")
+        self.assertTrue(routed["priority_routed"])
+
+        forced_local = select_preferred_ai_target(
+            "ollama",
+            "qwen2.5:7b",
+            "http://localhost:11434",
+            explicit_keys={"gemini": "AIza-fake-key"},
+            prefer_api=False,
+            check_env=False,
+        )
+        self.assertEqual(forced_local["provider"], "ollama")
+        self.assertFalse(forced_local["priority_routed"])
+
+        no_key_local = select_preferred_ai_target(
+            "ollama",
+            "qwen2.5:7b",
+            "http://localhost:11434",
+            explicit_keys={},
+            prefer_api=True,
+            check_env=False,
+        )
+        self.assertEqual(no_key_local["provider"], "ollama")
+
+    def test_live_dotenv_reloading_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "GEMINI_API_KEY=dotenv-gem-1\nCUSTOM_AI_BASE_URL=https://custom.example/v1/\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(resolve_api_key(dotenv_path=env_path), "dotenv-gem-1")
+                self.assertEqual(
+                    resolve_base_url(provider="openai_compatible", dotenv_path=env_path),
+                    "https://custom.example/v1",
+                )
+                self.assertEqual(
+                    get_configured_api_keys(dotenv_path=env_path),
+                    {"gemini": "dotenv-gem-1", "openai": "", "openai_compatible": ""},
+                )
+                # Ensure reading `.env` did not mutate `os.environ`.
+                self.assertNotIn("GEMINI_API_KEY", os.environ)
+
+                # Live reload when user saves changes to `.env` on disk.
+                env_path.write_text(
+                    "GEMINI_API_KEY=dotenv-gem-2\nOPENAI_API_KEY=dotenv-oa-2\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(resolve_optional_api_key(provider="gemini", dotenv_path=env_path), "dotenv-gem-2")
+                self.assertEqual(resolve_optional_api_key(provider="openai", dotenv_path=env_path), "dotenv-oa-2")
+                routed = select_preferred_ai_target("ollama", prefer_api=True, dotenv_path=env_path)
+                self.assertEqual(routed["provider"], "gemini")
+                self.assertEqual(routed["api_key"], "dotenv-gem-2")
+                self.assertTrue(routed["priority_routed"])
+
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "os-env-gem"}, clear=True):
+                self.assertEqual(resolve_api_key(dotenv_path=env_path), "os-env-gem")
+                self.assertEqual(resolve_api_key("ui-explicit", dotenv_path=env_path), "ui-explicit")
+
+    def test_vision_repairs_truncated_json_and_uses_text_model_on_cjk_leak(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        # Case 1: Truncated JSON on both calls (missing closing `"}`) recovers cleanly.
+        truncated_calls: list[str] = []
+
+        def fake_post_truncated(url, headers=None, json=None, timeout=None, stream=False):
+            if url.endswith("/api/show"):
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"capabilities": ["completion", "vision"]})
+            truncated_calls.append(str((json or {}).get("model", "")))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {
+                        "content": '{"has_text": true, "extracted_jp": "超かぐや姫！", "caption_vi": "Bìa sách: Siêu Công chúa Kaguya!'
+                    },
+                    "prompt_eval_count": 30,
+                    "eval_count": 20,
+                },
+            )
+
+        res_trunc = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="qwen2.5vl:7b",
+            http_post=fake_post_truncated,
+        )
+        self.assertTrue(res_trunc["has_text"])
+        self.assertEqual(res_trunc["caption_vi"], "Bìa sách: Siêu Công chúa Kaguya!")
+        self.assertEqual(len(truncated_calls), 2)
+
+        # Case 2: Vision fallback model leaks Kanji twice, then text model (`qwen2.5:7b`) translates cleanly.
+        models_called: list[str] = []
+
+        def fake_get(_url, timeout=None):
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "translategemma:4b"}]},
+            )
+
+        def fake_post_cjk(url, headers=None, json=None, timeout=None, stream=False):
+            if url.endswith("/api/show"):
+                caps = ["completion", "vision"] if (json or {}).get("model") == "translategemma:4b" else ["completion"]
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"capabilities": caps})
+            model_used = str((json or {}).get("model", ""))
+            models_called.append(model_used)
+            if model_used == "translategemma:4b":
+                return SimpleNamespace(
+                    status_code=200,
+                    text="",
+                    json=lambda: {
+                        "message": {"content": '{"has_text": true, "extracted_jp": "超かぐや姫！", "caption_vi": "Bìa: 超かぐや姫！"}'},
+                        "prompt_eval_count": 40,
+                        "eval_count": 12,
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"content": "<<<1>>>\nSiêu Công chúa Kaguya!"},
+                    "prompt_eval_count": 25,
+                    "eval_count": 10,
+                },
+            )
+
+        res_cjk = translate_image_text(
+            tiny_png,
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_get=fake_get,
+            http_post=fake_post_cjk,
+        )
+        self.assertTrue(res_cjk["has_text"])
+        self.assertEqual(res_cjk["extracted_jp"], "超かぐや姫！")
+        self.assertEqual(res_cjk["caption_vi"], "Siêu Công chúa Kaguya!")
+        self.assertEqual(models_called, ["translategemma:4b", "translategemma:4b", "qwen2.5:7b"])
+
+    def test_gemini_504_falls_back_to_25_flash_and_resizes_large_image(self) -> None:
+        import io
+        from PIL import Image
+        from core.ai_helper import _prepare_vision_image_payload
+
+        buf = io.BytesIO()
+        Image.new("RGB", (2000, 3000), color=(40, 80, 120)).save(buf, format="PNG")
+        big_png = buf.getvalue()
+        resized_bytes, resized_mime = _prepare_vision_image_payload(big_png, "image/png", max_dim=1280)
+        self.assertEqual(resized_mime, "image/jpeg")
+        with Image.open(io.BytesIO(resized_bytes)) as out_im:
+            self.assertLessEqual(max(out_im.size), 1280)
+
+        seen: list[tuple[str, object]] = []
+
+        class _FallbackModels:
+            def generate_content(self, **kwargs):
+                m = str(kwargs["model"])
+                cfg = kwargs["config"]
+                tcfg = getattr(cfg, "thinking_config", None)
+                seen.append((m, (getattr(tcfg, "thinking_level", None), getattr(tcfg, "thinking_budget", None))))
+                if m == "gemini-3.8-flash":
+                    raise RuntimeError("504 DEADLINE_EXCEEDED")
+                return SimpleNamespace(
+                    text='{"has_text": true, "extracted_jp": "超かぐや姫！", "caption_vi": "Siêu Công chúa Kaguya!"}',
+                    usage_metadata=SimpleNamespace(prompt_token_count=90, candidates_token_count=15),
+                )
+
+        res = translate_image_text(
+            big_png,
+            filename="cover.png",
+            provider="gemini",
+            model="gemini-3.8-flash",
+            thinking_level="low",
+            client=SimpleNamespace(models=_FallbackModels()),
+        )
+        self.assertEqual(res["model"], "gemini-2.5-flash")
+        self.assertEqual(res["caption_vi"], "Siêu Công chúa Kaguya!")
+        self.assertEqual(seen[0][0], "gemini-3.8-flash")
+        self.assertEqual(seen[1][0], "gemini-2.5-flash")
+        self.assertEqual(seen[1][1], (None, 0))
+
+    def test_chapter_title_cjk_leak_retries_cleanly_and_uses_heading_fallback(self) -> None:
+        # Case 1: Mixed batch succeeds when chapter_title CJK leak recovers on retry.
+        call_texts = [
+            "<<<chapter_title>>>\n口絵・目次\n<<<1>>>\nXin chào.",
+            "<<<chapter_title>>>\nMinh họa màu · Mục lục",
+        ]
+        emitted_titles: list[str] = []
+
+        class _RetryTitleModels:
+            def __init__(self) -> None:
+                self.i = 0
+
+            def generate_content(self, **_kwargs):
+                txt = call_texts[self.i]
+                self.i += 1
+                return SimpleNamespace(
+                    text=txt,
+                    usage_metadata=SimpleNamespace(prompt_token_count=20, candidates_token_count=10),
+                )
+
+        res = translate_paragraphs_batch(
+            [{"id": 1, "raw_text": "こんにちは。"}],
+            [],
+            chapter_title_jp="口絵・目次",
+            on_chapter_title=lambda t: emitted_titles.append(t),
+            client=SimpleNamespace(models=_RetryTitleModels()),
+        )
+        self.assertEqual(res.chapter_title_vi, "Minh họa màu · Mục lục")
+        self.assertEqual(res.translations[1], "Xin chào.")
+        self.assertEqual(emitted_titles, ["Minh họa màu · Mục lục"])
+
+        # Case 2: translate_titles_batch retries CJK-leaked `口絵・目次` and recovers via standard heading map if needed.
+        class _AlwaysCjkModels:
+            def generate_content(self, **_kwargs):
+                return SimpleNamespace(
+                    text='{"ch_1": "口絵・目次"}',
+                    usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5),
+                )
+
+        res_title = translate_titles_batch(
+            [("ch_1", "口絵・目次")],
+            [],
+            client=SimpleNamespace(models=_AlwaysCjkModels()),
+        )
+        self.assertEqual(res_title.translations["ch_1"], "Minh họa màu · Mục lục")
+
+    def test_custom_ai_model_endpoint_normalization_and_html_502_retry(self) -> None:
+        from core.ai_helper import _normalize_openai_endpoint, resolve_model_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "CUSTOM_AI_API_KEY=sk-tsr-demo\n"
+                "CUSTOM_AI_BASE_URL=https://proxy.example\n"
+                "CUSTOM_AI_MODEL=gpt-6.2-sol\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(resolve_model_name(provider="openai_compatible", dotenv_path=env_path), "gpt-6.2-sol")
+                target = select_preferred_ai_target("ollama", prefer_api=True, dotenv_path=env_path)
+                self.assertEqual(target["provider"], "openai_compatible")
+                self.assertEqual(target["model"], "gpt-6.2-sol")
+                self.assertEqual(target["base_url"], "https://proxy.example")
+
+        self.assertEqual(
+            _normalize_openai_endpoint("https://proxy.example", provider="openai_compatible"),
+            "https://proxy.example/v1/chat/completions",
+        )
+        self.assertEqual(
+            _normalize_openai_endpoint("https://proxy.example/v1/chat/completions", provider="openai_compatible"),
+            "https://proxy.example/v1/chat/completions",
+        )
+
+        # Transient 502 HTML page retries once cleanly; repeated 502 surfaces concise HTML <title> + model + URL.
+        seen_urls: list[str] = []
+
+        def fake_502_then_ok(url, headers=None, json=None, timeout=None, stream=False):
+            seen_urls.append(url)
+            if len(seen_urls) == 1:
+                return SimpleNamespace(
+                    status_code=502,
+                    text="<!DOCTYPE html><html><head><title>proxy.example | 502: Bad gateway</title></head></html>",
+                    json=lambda: {},
+                )
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [{"message": {"content": '{"1": "Đã dịch thành công"}'}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+                },
+            )
+
+        with patch("core.ai_helper.time.sleep"):
+            ok_res = translate_paragraphs_batch(
+                [{"id": 1, "raw_text": "テスト"}],
+                [],
+                provider="openai_compatible",
+                api_key="sk-tsr-demo",
+                base_url="https://proxy.example",
+                model="gpt-6.2-sol",
+                stream=False,
+                http_post=fake_502_then_ok,
+            )
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual(seen_urls[0], "https://proxy.example/v1/chat/completions")
+        self.assertEqual(ok_res.translations[1], "Đã dịch thành công")
+
+        def always_502(url, headers=None, json=None, timeout=None, stream=False):
+            return SimpleNamespace(
+                status_code=502,
+                text="<!DOCTYPE html><!--[if lt IE 7]><head><title>tuansieure.online | 502: Bad gateway</title></head>",
+                json=lambda: {},
+            )
+
+        with patch("core.ai_helper.time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                translate_paragraphs_batch(
+                    [{"id": 1, "raw_text": "テスト"}],
+                    [],
+                    provider="openai_compatible",
+                    api_key="sk-tsr-demo",
+                    base_url="https://tuansieure.online/v1",
+                    model="gpt-6.2-sol",
+                    stream=False,
+                    http_post=always_502,
+                )
+        err_msg = str(ctx.exception)
+        self.assertIn("502: Bad gateway", err_msg)
+        self.assertIn("model=gpt-6.2-sol", err_msg)
+        self.assertIn("https://tuansieure.online/v1/chat/completions", err_msg)
+        self.assertNotIn("<!DOCTYPE html>", err_msg)
+
+    def test_stream_parser_handles_split_angle_brackets_and_truncated_streams(self) -> None:
+        from core.ai_helper import _TaggedStreamParser
+
+        # 1. Splitting `<<<1>>>` and `<<<10>>>` across `<` | `<<` | `<10>` | `>>` must never bleed tags into text.
+        keys = [str(i) for i in range(1, 11)]
+        chunks = [
+            "<<",
+            "<1>>>\nĐoạn 1.<",
+            "<",
+            "<2>>>\nĐoạn 2.",
+        ]
+        for idx in range(3, 10):
+            chunks.append(f"\n<<<{idx}>>>\nĐoạn {idx}.")
+        chunks.extend(["\n\n<<", "<10", ">", ">>\n──Có một nữ sinh."])
+
+        emitted_pairs: list[tuple[str, str]] = []
+        parser = _TaggedStreamParser(keys, on_item=lambda k, v: emitted_pairs.append((k, v)))
+        for ch in chunks:
+            parser.feed(ch)
+        parsed = parser.finish()
+        self.assertEqual(parsed["1"], "Đoạn 1.")
+        self.assertEqual(parsed["9"], "Đoạn 9.")
+        self.assertEqual(parsed["10"], "──Có một nữ sinh.")
+        self.assertEqual(dict(emitted_pairs)["9"], "Đoạn 9.")
+        self.assertNotIn("<<<10>>>", dict(emitted_pairs)["9"])
+
+        # 2. SSE stream dropped mid-sentence without [DONE]/finish_reason retries once cleanly instead of saving partial text.
+        attempts = 0
+
+        def drop_then_ok(url, headers=None, json=None, timeout=None, stream=False):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                lines = [
+                    b'data: {"choices": [{"delta": {"content": "<<<1>>>\\nM\xe1\xbb\x9f m\xe1\xba\xaft ra, tr\xe1\xbb\x9di s\xe1\xbb\xa5"}}]}',
+                ]
+            else:
+                lines = [
+                    b'data: {"choices": [{"delta": {"content": "<<<1>>>\\nM\xe1\xbb\x9f m\xe1\xba\xaft ra, tr\xe1\xbb\x9di s\xe1\xba\xadp t\xe1\xbb\x91i."}}]}',
+                    b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}',
+                    b"data: [DONE]",
+                ]
+            return SimpleNamespace(status_code=200, text="", iter_lines=lambda decode_unicode=False: iter(lines))
+
+        emitted_retry: list[tuple[int, str]] = []
+        with patch("core.ai_helper.time.sleep"):
+            res = translate_paragraphs_batch(
+                [{"id": 19, "raw_text": "目を開けると、部屋は真っ暗だ。"}],
+                [],
+                provider="openai_compatible",
+                api_key="sk-test",
+                base_url="https://proxy.example",
+                model="gpt-6-sol",
+                stream=True,
+                on_paragraph=lambda pid, txt: emitted_retry.append((pid, txt)),
+                http_post=drop_then_ok,
+            )
+        self.assertEqual(attempts, 2)
+        self.assertEqual(res.translations[19], "Mở mắt ra, trời sập tối.")
+        self.assertEqual(emitted_retry, [(19, "Mở mắt ra, trời sập tối.")])
+
+        # 3. `finish_reason=length` aborts before flushing partial text, while `FinishReason.STOP` enum succeeds.
+        def length_cut(url, headers=None, json=None, timeout=None, stream=False):
+            lines = [
+                b'data: {"choices": [{"delta": {"content": "<<<1>>>\\nB\xe1\xbb\x8b c\xe1\xba\xaft"}}]}',
+                b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}',
+                b"data: [DONE]",
+            ]
+            return SimpleNamespace(status_code=200, text="", iter_lines=lambda decode_unicode=False: iter(lines))
+
+        never_saved: list[tuple[int, str]] = []
+        with self.assertRaisesRegex(RuntimeError, "finish_reason=length"):
+            translate_paragraphs_batch(
+                [{"id": 20, "raw_text": "テスト。"}],
+                [],
+                provider="openai_compatible",
+                api_key="sk-test",
+                base_url="https://proxy.example",
+                model="gpt-6-sol",
+                stream=True,
+                on_paragraph=lambda pid, txt: never_saved.append((pid, txt)),
+                http_post=length_cut,
+            )
+        self.assertEqual(never_saved, [])
+
+        from google.genai import types
+
+        class _EnumStopGemini:
+            def generate_content_stream(self, **_kwargs):
+                yield SimpleNamespace(
+                    text="<<<1>>>\nHoàn chỉnh.",
+                    candidates=[SimpleNamespace(finish_reason=types.FinishReason.STOP)],
+                    usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5),
+                )
+
+        res_gem = translate_paragraphs_batch(
+            [{"id": 21, "raw_text": "完了。"}],
+            [],
+            provider="gemini",
+            client=SimpleNamespace(models=_EnumStopGemini()),
+        )
+        self.assertEqual(res_gem.translations[21], "Hoàn chỉnh.")
+
+    def test_extract_glossary_recovers_concatenated_json_and_proxy_sse_in_non_stream_mode(self) -> None:
+        # 1. Proxy concatenates multiple chunk JSON objects on one line (would raise `Extra data` in `resp.json()`).
+        chunk_body = (
+            json.dumps({"id": "c1", "choices": [{"delta": {"role": "assistant", "content": ""}}]})
+            + json.dumps({"choices": [{"delta": {"content": '{"terms": [{"term_jp": "ヤチヨ", '}}]})
+            + json.dumps({"choices": [{"delta": {"content": '"term_vi": "Yachiyo", "category": "character", "note": ""}], "character_sheet": "- Yachiyo: xưng tôi."}'}}]})
+            + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 25}})
+        ).encode("utf-8")
+
+        def fake_concat_post(url, headers=None, json=None, timeout=None, stream=False):
+            import json as _json
+
+            def _bad_json():
+                return _json.loads(chunk_body.decode("utf-8"))
+
+            return SimpleNamespace(status_code=200, content=chunk_body, text=chunk_body.decode("utf-8"), json=_bad_json)
+
+        res1 = extract_glossary_with_ai(
+            [{"raw_text": "ヤチヨは笑った。", "translated_text": "Yachiyo mỉm cười."}],
+            provider="openai_compatible",
+            api_key="sk-test",
+            base_url="https://proxy.example",
+            model="gpt-6.3-astra",
+            http_post=fake_concat_post,
+        )
+        self.assertEqual(res1["terms"][0]["term_vi"], "Yachiyo")
+        self.assertIn("Yachiyo", res1["character_sheet"])
+        self.assertEqual(res1["input_tokens"], 50)
+        self.assertEqual(res1["output_tokens"], 25)
+
+        # 2. Proxy returns SSE `data:` frames when `stream=False`, plus extra trailing prose after AI's JSON.
+        sse_body = (
+            'data: {"choices": [{"delta": {"content": "{\\"terms\\": [{\\"term_jp\\": \\"彩葉\\", \\"term_vi\\": \\"Iroha\\", \\"category\\": \\"character\\", \\"note\\": \\"\\"}], \\"character_sheet\\": \\"- Iroha: xưng tớ.\\"} trailing comment"}}]}\n'
+            'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n'
+            "data: [DONE]\n"
+        ).encode("utf-8")
+
+        def fake_sse_nonstream(url, headers=None, json=None, timeout=None, stream=False):
+            import json as _json
+
+            return SimpleNamespace(
+                status_code=200,
+                content=sse_body,
+                text=sse_body.decode("utf-8"),
+                json=lambda: _json.loads(sse_body.decode("utf-8")),
+            )
+
+        res2 = extract_glossary_with_ai(
+            [{"raw_text": "彩葉は頷いた。", "translated_text": "Iroha gật đầu."}],
+            provider="openai_compatible",
+            api_key="sk-test",
+            base_url="https://proxy.example",
+            model="gpt-6.3-astra",
+            http_post=fake_sse_nonstream,
+        )
+        self.assertEqual(res2["terms"][0]["term_vi"], "Iroha")
+        self.assertIn("Iroha", res2["character_sheet"])
+
+        # 3. HTTP 200 HTML error page or metadata+error object surfaces clear error instead of raw JSONDecodeError.
+        html_body = b"<!DOCTYPE html><html><head><title>502 Proxy Error</title></head></html>"
+        with self.assertRaisesRegex(RuntimeError, "502 Proxy Error"):
+            extract_glossary_with_ai(
+                [{"raw_text": "テスト。", "translated_text": "Thử nghiệm."}],
+                provider="openai_compatible",
+                api_key="sk-test",
+                base_url="https://proxy.example",
+                model="gpt-6.3-astra",
+                http_post=lambda *_a, **_kw: SimpleNamespace(
+                    status_code=200,
+                    content=html_body,
+                    text=html_body.decode("utf-8"),
+                    json=lambda: json.loads(html_body.decode("utf-8")),
+                ),
+            )
 
 
 if __name__ == "__main__":

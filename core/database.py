@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS series (
     release_date    TEXT NOT NULL DEFAULT '',
     shelf_date      TEXT NOT NULL DEFAULT '',
     character_sheet TEXT NOT NULL DEFAULT '',
+    style_examples  TEXT NOT NULL DEFAULT '',
     source_epub_path TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -158,6 +159,8 @@ def init_db(db_path: Path | str | None = None) -> None:
             )
         if "character_sheet" not in cols:
             conn.execute("ALTER TABLE series ADD COLUMN character_sheet TEXT NOT NULL DEFAULT ''")
+        if "style_examples" not in cols:
+            conn.execute("ALTER TABLE series ADD COLUMN style_examples TEXT NOT NULL DEFAULT ''")
         if "source_epub_path" not in cols:
             conn.execute("ALTER TABLE series ADD COLUMN source_epub_path TEXT NOT NULL DEFAULT ''")
 
@@ -174,6 +177,7 @@ def create_series(
     release_date: str = "",
     shelf_date: str = "",
     character_sheet: str = "",
+    style_examples: str = "",
     source_epub_path: str = "",
     db_path: Path | str | None = None,
 ) -> int:
@@ -184,9 +188,9 @@ def create_series(
             """
             INSERT INTO series (
                 title_jp, title_vi, author, illustrator, release_date, shelf_date,
-                character_sheet, source_epub_path
+                character_sheet, style_examples, source_epub_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title_jp.strip(),
@@ -196,6 +200,7 @@ def create_series(
                 release_date.strip(),
                 resolved_shelf,
                 character_sheet.strip(),
+                style_examples.strip(),
                 source_epub_path.strip(),
             ),
         )
@@ -240,9 +245,10 @@ def update_series(
     illustrator: str | None = None,
     release_date: str | None = None,
     shelf_date: str | None = None,
+    style_examples: str | None = None,
     db_path: Path | str | None = None,
 ) -> bool:
-    """Update metadata (and optionally illustrator, release/shelf date, character sheet) for an existing series."""
+    """Update metadata (and optionally illustrator, release/shelf date, character sheet, style examples) for an existing series."""
     fields = ["title_jp = ?", "title_vi = ?", "author = ?"]
     params: list[Any] = [title_jp.strip(), title_vi.strip(), author.strip()]
     if illustrator is not None:
@@ -257,9 +263,26 @@ def update_series(
     if character_sheet is not None:
         fields.append("character_sheet = ?")
         params.append(character_sheet.strip())
+    if style_examples is not None:
+        fields.append("style_examples = ?")
+        params.append(style_examples.strip())
     params.append(series_id)
     with get_connection(db_path) as conn:
         cur = conn.execute(f"UPDATE series SET {', '.join(fields)} WHERE id = ?", params)
+        return cur.rowcount > 0
+
+
+def _update_series_text_column(
+    series_id: int,
+    column: str,
+    value: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Update one validated text metadata column on `series`."""
+    if column not in ("character_sheet", "style_examples", "source_epub_path"):
+        raise ValueError(f"Unsupported series column: {column!r}")
+    with get_connection(db_path) as conn:
+        cur = conn.execute(f"UPDATE series SET {column} = ? WHERE id = ?", (value.strip(), series_id))
         return cur.rowcount > 0
 
 
@@ -269,12 +292,16 @@ def update_series_character_sheet(
     db_path: Path | str | None = None,
 ) -> bool:
     """Update only the character sheet / pronoun rules for a series."""
-    with get_connection(db_path) as conn:
-        cur = conn.execute(
-            "UPDATE series SET character_sheet = ? WHERE id = ?",
-            (character_sheet.strip(), series_id),
-        )
-        return cur.rowcount > 0
+    return _update_series_text_column(series_id, "character_sheet", character_sheet, db_path=db_path)
+
+
+def update_series_style_examples(
+    series_id: int,
+    style_examples: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Update only the few-shot style examples / tone guide for a series."""
+    return _update_series_text_column(series_id, "style_examples", style_examples, db_path=db_path)
 
 
 def update_series_source_epub(

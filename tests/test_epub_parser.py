@@ -19,7 +19,7 @@ from core.database import (
     resolve_series_image_path,
     save_paragraph_translation,
 )
-from core.epub_parser import import_epub_to_db, parse_epub, resplit_series_from_epub
+from core.epub_parser import import_epub_to_db, inspect_epub_toc_status, parse_epub, resplit_series_from_epub
 
 
 def _build_sample_japanese_epub(dest: Path) -> None:
@@ -261,6 +261,64 @@ class EpubParserTests(unittest.TestCase):
             ("序章", ["序章", "Nội dung 1."]),
             ("第一章", ["第一章", "Nội dung 2."]),
         ])
+
+    def test_image_only_toc_candidate_detection_and_explicit_titles_alignment(self) -> None:
+        img_toc_epub = self.tmp_dir / "image_toc_only.epub"
+        book = epub.EpubBook()
+        book.set_identifier("img-toc-001")
+        book.set_title("Image TOC Book")
+        book.set_language("ja")
+
+        assets = [
+            ("images/cover.png", self._png_bytes(600, 850, (30, 50, 90))),
+            ("images/toc_only.png", self._png_bytes(800, 550, (255, 255, 255))),
+            ("images/story_bw.png", self._png_bytes(600, 850, (50, 50, 50))),
+        ]
+        for idx, (fname, data) in enumerate(assets):
+            book.add_item(epub.EpubItem(uid=f"im_{idx}", file_name=fname, media_type="image/png", content=data))
+
+        # No text CONTENTS anywhere; only intro text + TOC image + plain custom chapter titles in body.
+        d0 = epub.EpubHtml(title="Unknown", file_name="split_000.html", lang="ja")
+        d0.content = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<p><img src="images/cover.png" /></p>'
+            "<p>Trang dẫn nhập ngắn giới thiệu thế giới.</p>"
+            '<p><img src="images/toc_only.png" /></p>'
+            "<p>Bắt đầu</p>"
+            "<p>Mở đầu câu chuyện ngắn gọn.</p>"
+            "<p>一章</p>"
+            "<p>Đoạn đầu chương một.</p>"
+            '<p><img src="images/story_bw.png" /></p>'
+            "<p>Ae game thủ bắt đầu hành trình</p>"
+            "<p>Tiếp nối hành trình sau ảnh minh họa.</p>"
+            "<p>Kết thúc</p>"
+            "<p>Đoạn kết toàn bộ tập truyện.</p>"
+            "</body></html>"
+        )
+        book.add_item(d0)
+        book.toc = (epub.Link("split_000.html", "Start", "start"),)
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        book.spine = ["nav", d0]
+        epub.write_epub(str(img_toc_epub), book)
+
+        status = inspect_epub_toc_status(img_toc_epub)
+        self.assertTrue(status["needs_image_toc"])
+        self.assertEqual([name for name, _ in status["front_images"]], ["cover.png", "toc_only.png", "story_bw.png"][:len(status["front_images"])])
+        self.assertIn("toc_only.png", [name for name, _ in status["front_images"]])
+
+        # Simulate OCR returning `第1章` instead of `一章` plus plain custom title `Ae game thủ bắt đầu hành trình`.
+        parsed = parse_epub(
+            img_toc_epub,
+            toc_titles=["Bắt đầu", "第1章", "Ae game thủ bắt đầu hành trình", "Kết thúc"],
+            toc_image_name="toc_only.png",
+        )
+        self.assertEqual(
+            [c.title_jp for c in parsed.chapters],
+            ["口絵・目次", "Bắt đầu", "第1章", "Ae game thủ bắt đầu hành trình", "Kết thúc"],
+        )
+        self.assertIn("[IMAGE: toc_only.png]", parsed.chapters[0].paragraphs)
+        self.assertIn("[IMAGE: story_bw.png]", parsed.chapters[2].paragraphs)
 
 
 if __name__ == "__main__":

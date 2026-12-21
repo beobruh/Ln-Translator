@@ -27,6 +27,7 @@ from core.database import (
     update_chapters_titles,
     update_series,
     update_series_character_sheet,
+    update_series_style_examples,
     upsert_glossary_term,
 )
 
@@ -106,6 +107,9 @@ class DatabaseTests(unittest.TestCase):
         update_series_character_sheet(sid, "Nam chính xưng tôi.", db_path=self.db_path)
         self.assertEqual(get_series(sid, db_path=self.db_path)["character_sheet"], "Nam chính xưng tôi.")
 
+        update_series_style_examples(sid, "JP: おはよう\nVI: Chào buổi sáng!", db_path=self.db_path)
+        self.assertEqual(get_series(sid, db_path=self.db_path)["style_examples"], "JP: おはよう\nVI: Chào buổi sáng!")
+
         tm = lookup_translation_memory(sid, db_path=self.db_path)
         self.assertEqual(tm["第一章"], "Chương 1: Đã đổi tên")
         self.assertEqual(tm["「おはよう」と彼女は言った。"], '"Chào buổi sáng," cô nói.')
@@ -162,6 +166,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(migrated["illustrator"], "")
         self.assertEqual(migrated["release_date"], "")
         self.assertEqual(migrated["shelf_date"], "16.12.2026")
+        self.assertEqual(migrated["style_examples"], "")
 
 
 if __name__ == "__main__":
