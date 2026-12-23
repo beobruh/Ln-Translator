@@ -1467,6 +1467,160 @@ class AiHelperTests(unittest.TestCase):
                 ),
             )
 
+    def test_ask_translation_assistant_across_providers_with_context(self) -> None:
+        from core.ai_helper import ask_translation_assistant
+
+        with self.assertRaisesRegex(ValueError, "câu hỏi"):
+            ask_translation_assistant("   ")
+
+        # 1. Ollama native keeps assistant system instruction and strips <think> blocks.
+        ollama_calls: list[dict] = []
+
+        def fake_ollama(url, headers=None, json=None, timeout=None, stream=False):
+            ollama_calls.append(dict(json or {}))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"role": "assistant", "content": "<think>suy nghĩ</think>Nên dịch là: 'Này, đợi tớ với!'"},
+                    "prompt_eval_count": 65,
+                    "eval_count": 18,
+                },
+            )
+
+        res_ol = ask_translation_assistant(
+            "Câu đoạn #19 xưng hô sao cho mượt?",
+            history=[{"role": "user", "content": "Aoi gọi Minato là gì?"}, {"role": "assistant", "content": "Gọi là 'tớ - cậu'."}],
+            series_title="Công chúa vũ trụ: Kaguya!",
+            chapter_title="#2 · Gặp gỡ",
+            character_sheet="- Aoi: xưng 'tớ', gọi Minato là 'cậu'.",
+            glossary_terms=[
+                {"term_jp": "葵", "term_vi": "Aoi", "note": "Nữ chính"},
+                {"term_jp": "魔王", "term_vi": "Ma Vương", "note": "Không xuất hiện"},
+            ],
+            context_paragraphs=[
+                {"para_order": 1, "raw_text": "[IMAGE: cover.jpg]", "translated_text": "[IMAGE: cover.jpg]"},
+                {"para_order": 19, "raw_text": "「ちょっと、葵！」", "translated_text": ""},
+            ],
+            active_page="✍️ Dịch Song Ngữ",
+            app_ai_label="Ollama (qwen2.5:7b)",
+            last_error="Lỗi API 502 trước đó",
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_post=fake_ollama,
+        )
+        self.assertEqual(res_ol["answer"], "Nên dịch là: 'Này, đợi tớ với!'")
+        self.assertEqual(res_ol["input_tokens"], 65)
+        self.assertEqual(res_ol["output_tokens"], 18)
+        self.assertEqual(len(ollama_calls[0]["messages"]), 2)
+        self.assertEqual(ollama_calls[0]["messages"][0]["role"], "system")
+        sent_user_prompt = ollama_calls[0]["messages"][1]["content"]
+        self.assertIn("葵 => Aoi", sent_user_prompt)
+        self.assertNotIn("魔王", sent_user_prompt)
+        self.assertNotIn("cover.jpg", sent_user_prompt)
+        self.assertIn("Đoạn #19", sent_user_prompt)
+        self.assertIn("Lỗi API 502 trước đó", sent_user_prompt)
+
+        # 2. Gemini client also answers free-form assistant questions cleanly.
+        res_gem = ask_translation_assistant(
+            "Sao Ollama báo không đọc được ảnh?",
+            provider="gemini",
+            model="gemini-3.8-flash",
+            client=_FakeClient("Vì model văn bản không có Vision; hãy chọn Gemini hoặc tải `qwen2.5vl:7b`."),
+        )
+        self.assertIn("qwen2.5vl:7b", res_gem["answer"])
+
+        # 3. OpenAI-compatible proxy returns plain text reply cleanly.
+        res_oa = ask_translation_assistant(
+            "Kiểm tra cấu trúc câu giúp tôi.",
+            provider="openai_compatible",
+            api_key="sk-test",
+            base_url="https://proxy.example",
+            model="gpt-6-sol",
+            http_post=lambda *_a, **_kw: SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [{"message": {"content": "Cấu trúc nhấn mạnh tâm trạng ngạc nhiên."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 12},
+                },
+            ),
+        )
+        self.assertIn("tâm trạng ngạc nhiên", res_oa["answer"])
+
+        # 4. Image-only or image + question triggers multimodal Vision across Ollama auto-fallback and OpenAI-compatible.
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        ollama_img_calls: list[dict] = []
+
+        def fake_img_get(_url, timeout=None):
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "qwen2.5vl:7b"}]},
+            )
+
+        def fake_img_post(url, headers=None, json=None, timeout=None, stream=False):
+            if url.endswith("/api/show"):
+                caps = ["completion", "vision"] if (json or {}).get("model") == "qwen2.5vl:7b" else ["completion"]
+                return SimpleNamespace(status_code=200, text="", json=lambda: {"capabilities": caps})
+            ollama_img_calls.append(dict(json or {}))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "message": {"role": "assistant", "content": "Ảnh báo lỗi 502; hãy kiểm tra Base URL hoặc đổi model."},
+                    "prompt_eval_count": 88,
+                    "eval_count": 20,
+                },
+            )
+
+        res_ol_img = ask_translation_assistant(
+            "",
+            image_source=tiny_png,
+            image_filename="error_screen.png",
+            provider="ollama",
+            model="qwen2.5:7b",
+            http_get=fake_img_get,
+            http_post=fake_img_post,
+        )
+        self.assertEqual(res_ol_img["model"], "qwen2.5vl:7b")
+        self.assertEqual(res_ol_img["fallback_from_model"], "qwen2.5:7b")
+        self.assertIn("502", res_ol_img["answer"])
+        self.assertEqual(len(ollama_img_calls[0]["messages"][-1]["images"]), 1)
+
+        oa_img_calls: list[dict] = []
+
+        def fake_oa_img(url, headers=None, json=None, timeout=None, stream=False):
+            oa_img_calls.append(dict(json or {}))
+            return SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [{"message": {"content": "Chữ trên ảnh là 'Biển báo nguy hiểm'."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 95, "completion_tokens": 15},
+                },
+            )
+
+        res_oa_img = ask_translation_assistant(
+            "Dịch giúp chữ trong ảnh này.",
+            image_source=tiny_png,
+            image_mime="image/png",
+            image_filename="sign.png",
+            provider="openai_compatible",
+            api_key="sk-test",
+            base_url="https://proxy.example",
+            model="gpt-6.3-astra",
+            http_post=fake_oa_img,
+        )
+        self.assertIn("Biển báo nguy hiểm", res_oa_img["answer"])
+        user_parts = oa_img_calls[0]["messages"][-1]["content"]
+        self.assertEqual(user_parts[1]["type"], "image_url")
+        self.assertTrue(user_parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
 
 if __name__ == "__main__":
     unittest.main()
