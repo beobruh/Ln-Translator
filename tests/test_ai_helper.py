@@ -348,12 +348,38 @@ class AiHelperTests(unittest.TestCase):
 
         models = list_ollama_models(
             "http://localhost:11434/v1",
-            http_get=lambda url, timeout=3.0: SimpleNamespace(
+            http_get=lambda url, timeout=10.0: SimpleNamespace(
                 status_code=200,
                 json=lambda: {"models": [{"name": "qwen2.5:7b"}, {"name": "translategemma:4b"}]},
             ),
         )
         self.assertEqual(models, ["qwen2.5:7b", "translategemma:4b"])
+
+        # Falls back from `localhost` -> `127.0.0.1` and retries transient 500 during Ollama GPU startup.
+        probe_calls: list[str] = []
+
+        def flaky_localhost_get(url, timeout=10.0):
+            probe_calls.append(url)
+            if "localhost" in url:
+                raise requests.ConnectTimeout("timed out on ::1")
+            if len(probe_calls) == 2:
+                return SimpleNamespace(status_code=500, json=lambda: {})
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"models": [{"name": "ln-kaguya-qwen25-7b:latest"}]},
+            )
+
+        with patch("core.ai_helper.time.sleep"):
+            recovered = list_ollama_models("http://localhost:11434", http_get=flaky_localhost_get)
+        self.assertEqual(recovered, ["ln-kaguya-qwen25-7b:latest"])
+        self.assertEqual(
+            probe_calls,
+            [
+                "http://localhost:11434/api/tags",
+                "http://127.0.0.1:11434/api/tags",
+                "http://127.0.0.1:11434/api/tags",
+            ],
+        )
 
         tagged_with_think = "<think>suy nghi linh tinh</think>\n<<<1>>>\n<think>them</think>Bản dịch sạch."
         self.assertEqual(parse_tagged_translations(tagged_with_think, ["1"]), {"1": "Bản dịch sạch."})
@@ -478,7 +504,7 @@ class AiHelperTests(unittest.TestCase):
             stream=False,
             http_post=fake_post,
         )
-        self.assertEqual(calls[0]["url"], "http://localhost:11434/api/chat")
+        self.assertEqual(calls[0]["url"], "http://127.0.0.1:11434/api/chat")
         self.assertEqual(len(calls[0]["json"]["messages"]), 1)
         self.assertIn("Please translate the following Japanese text into Vietnamese:\n\n\n「おはよう」", calls[0]["json"]["messages"][0]["content"])
         self.assertEqual(res.translations[1], "Chào buổi sáng.")

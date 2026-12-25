@@ -850,6 +850,8 @@ def _render_sidebar_ai_settings() -> AISettings:
 
         base_url = ""
         if spec.id != "gemini":
+            if spec.id == "ollama" and st.session_state.get("ai_base_url") == "http://localhost:11434":
+                st.session_state["ai_base_url"] = spec.default_base_url
             base_url = st.text_input("Base URL", key="ai_base_url")
 
         if spec.id == "ollama":
@@ -858,7 +860,10 @@ def _render_sidebar_ai_settings() -> AISettings:
                     target_ollama_url = base_url or spec.default_base_url
                     found = list_ollama_models(target_ollama_url)
                     st.session_state["ollama_installed_models"] = found
-                    st.session_state["ollama_vision_models"] = list_ollama_vision_models(target_ollama_url)
+                    st.session_state["ollama_vision_models"] = list_ollama_vision_models(
+                        target_ollama_url,
+                        installed_models=found,
+                    )
                     if not found:
                         st.warning("Ollama đang chạy nhưng chưa tải model nào. Chạy `ollama pull qwen2.5:7b`.")
                 except Exception as exc:
