@@ -153,7 +153,7 @@ class AutoRunConfig:
     provider: str = "ollama"
     api_key: str = ""
     model: str = "qwen2.5:7b"
-    base_url: str = "http://localhost:11434"
+    base_url: str = "http://127.0.0.1:11434"
     thinking_level: str = DEFAULT_THINKING_LEVEL
     quote_style: str = DEFAULT_QUOTE_STYLE
     term_mode: str = DEFAULT_TERM_MODE
@@ -1267,13 +1267,16 @@ def _render_sidebar_settings() -> AutoRunConfig:
         )
     base_url = ""
     if spec.id != "gemini":
+        if spec.id == "ollama" and st.session_state.get("auto_base_url") == "http://localhost:11434":
+            st.session_state["auto_base_url"] = spec.default_base_url
         base_url = st.sidebar.text_input("Base URL", key="auto_base_url")
 
     if spec.id == "ollama" and st.sidebar.button("🔄 Quét model trên Ollama", use_container_width=True):
         try:
             url = base_url or spec.default_base_url
-            st.session_state["auto_ollama_models"] = list_ollama_models(url)
-            st.session_state["auto_ollama_vision_models"] = list_ollama_vision_models(url)
+            found = list_ollama_models(url)
+            st.session_state["auto_ollama_models"] = found
+            st.session_state["auto_ollama_vision_models"] = list_ollama_vision_models(url, installed_models=found)
         except Exception as exc:
             st.sidebar.error(str(exc))
 

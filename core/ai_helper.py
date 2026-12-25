@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import requests
 from dotenv import dotenv_values, load_dotenv
@@ -37,6 +37,8 @@ _GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
 DEFAULT_THINKING_LEVEL = "low"
 DEFAULT_TIMEOUT_SECONDS = 120
 DEFAULT_LOCAL_TIMEOUT_SECONDS = 300
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_PROBE_TIMEOUT = 10.0
 DEFAULT_BATCH_MAX_CHARS = 2500
 DEFAULT_BATCH_MAX_ITEMS = 20
 DEFAULT_LOCAL_BATCH_MAX_CHARS = 550
@@ -284,7 +286,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         env_key="OLLAMA_API_KEY",
         default_model="qwen2.5:7b",
         suggested_models=("qwen2.5:7b", "qwen3:8b", "translategemma:4b"),
-        default_base_url="http://localhost:11434",
+        default_base_url=DEFAULT_OLLAMA_BASE_URL,
         requires_api_key=False,
     ),
     "gemini": ProviderSpec(
@@ -382,11 +384,46 @@ def recommended_polish_limits(provider: str, model: str = "") -> tuple[int, int]
 
 
 def _ollama_root_url(base_url: str | None) -> str:
-    root = (base_url or "http://localhost:11434").strip().rstrip("/")
+    root = (base_url or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
     for suffix in ("/api/chat", "/api/tags", "/v1"):
         if root.endswith(suffix):
             root = root[: -len(suffix)].rstrip("/")
-    return root or "http://localhost:11434"
+    return root or DEFAULT_OLLAMA_BASE_URL
+
+
+def _ollama_loopback_fallback_url(url: str) -> str | None:
+    """Return a `127.0.0.1` equivalent when `url` targets `localhost` (avoids slow Windows IPv6 stall)."""
+    parsed = urlparse(url)
+    if (parsed.hostname or "").lower() != "localhost":
+        return None
+    netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+def _request_ollama_with_fallback(
+    req_fn: Callable[..., Any],
+    url: str,
+    *,
+    retries_on_5xx: int = 0,
+    **kwargs: Any,
+) -> Any:
+    """Call Ollama HTTP endpoint, falling back from `localhost` -> `127.0.0.1` and retrying transient 5xx."""
+    target = url
+    try:
+        resp = req_fn(target, **kwargs)
+    except requests.RequestException:
+        fallback_url = _ollama_loopback_fallback_url(url)
+        if not fallback_url:
+            raise
+        target = fallback_url
+        resp = req_fn(target, **kwargs)
+
+    for _ in range(retries_on_5xx):
+        if int(getattr(resp, "status_code", 200)) not in (500, 502, 503):
+            break
+        time.sleep(0.6)
+        resp = req_fn(target, **kwargs)
+    return resp
 
 
 def _force_utf8_encoding(resp: Any) -> None:
@@ -623,9 +660,9 @@ def _strip_source_echo(translated: str, raw_source: str) -> str:
 
 
 def list_ollama_models(
-    base_url: str = "http://localhost:11434",
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
     *,
-    timeout: float = 3.0,
+    timeout: float = DEFAULT_OLLAMA_PROBE_TIMEOUT,
     http_get: Callable[..., Any] | None = None,
 ) -> list[str]:
     """Query Ollama's `/api/tags` endpoint and return installed model names."""
@@ -633,7 +670,7 @@ def list_ollama_models(
     url = f"{root}/api/tags"
     get_fn = http_get if http_get is not None else _get_http_session().get
     try:
-        resp = get_fn(url, timeout=timeout)
+        resp = _request_ollama_with_fallback(get_fn, url, retries_on_5xx=2, timeout=timeout)
     except requests.RequestException as exc:
         raise RuntimeError(
             f"Không kết nối được tới Ollama tại {root}. Hãy mở Ollama (hoặc chạy 'ollama serve') trước."
@@ -664,16 +701,21 @@ _VISION_NAME_HINTS = (
 
 def _ollama_model_capabilities(
     model_name: str,
-    base_url: str = "http://localhost:11434",
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
     *,
-    timeout: float = 3.0,
+    timeout: float = DEFAULT_OLLAMA_PROBE_TIMEOUT,
     http_post: Callable[..., Any] | None = None,
 ) -> list[str] | None:
     """Query Ollama `/api/show` and return lowercase capability list, or None if unavailable."""
     root = _ollama_root_url(base_url)
     post_fn = http_post if http_post is not None else _get_http_session().post
     try:
-        resp = post_fn(f"{root}/api/show", json={"model": model_name}, timeout=timeout)
+        resp = _request_ollama_with_fallback(
+            post_fn,
+            f"{root}/api/show",
+            json={"model": model_name},
+            timeout=timeout,
+        )
         _force_utf8_encoding(resp)
         if getattr(resp, "status_code", 500) >= 400:
             return None
@@ -695,17 +737,21 @@ def _vision_priority(model_name: str) -> int:
 
 
 def list_ollama_vision_models(
-    base_url: str = "http://localhost:11434",
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
     *,
-    timeout: float = 3.0,
+    timeout: float = DEFAULT_OLLAMA_PROBE_TIMEOUT,
     http_get: Callable[..., Any] | None = None,
     http_post: Callable[..., Any] | None = None,
+    installed_models: Sequence[str] | None = None,
 ) -> list[str]:
     """Return installed Ollama models capable of Vision, ranked by OCR quality."""
-    try:
-        models = list_ollama_models(base_url, timeout=timeout, http_get=http_get)
-    except Exception:
-        return []
+    if installed_models is not None:
+        models = [str(m) for m in installed_models if m]
+    else:
+        try:
+            models = list_ollama_models(base_url, timeout=timeout, http_get=http_get)
+        except Exception:
+            return []
     vision_models: list[str] = []
     for name in models:
         caps = _ollama_model_capabilities(name, base_url, timeout=timeout, http_post=http_post)
@@ -719,10 +765,10 @@ def list_ollama_vision_models(
 
 
 def find_ollama_vision_model(
-    base_url: str = "http://localhost:11434",
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
     exclude_model: str = "",
     *,
-    timeout: float = 3.0,
+    timeout: float = DEFAULT_OLLAMA_PROBE_TIMEOUT,
     http_get: Callable[..., Any] | None = None,
     http_post: Callable[..., Any] | None = None,
 ) -> str | None:
@@ -1879,7 +1925,14 @@ def _call_ollama_native(
 
     post_fn = http_post if http_post is not None else _get_http_session().post
     try:
-        resp = post_fn(endpoint, headers=headers, json=body, timeout=timeout_seconds, stream=use_stream)
+        resp = _request_ollama_with_fallback(
+            post_fn,
+            endpoint,
+            headers=headers,
+            json=body,
+            timeout=timeout_seconds,
+            stream=use_stream,
+        )
         _force_utf8_encoding(resp)
 
         if resp.status_code == 400:
@@ -1892,7 +1945,14 @@ def _call_ollama_native(
                 body.pop("format", None)
                 retried = True
             if retried:
-                resp = post_fn(endpoint, headers=headers, json=body, timeout=timeout_seconds, stream=use_stream)
+                resp = _request_ollama_with_fallback(
+                    post_fn,
+                    endpoint,
+                    headers=headers,
+                    json=body,
+                    timeout=timeout_seconds,
+                    stream=use_stream,
+                )
                 _force_utf8_encoding(resp)
     except requests.RequestException as exc:
         raise RuntimeError(
